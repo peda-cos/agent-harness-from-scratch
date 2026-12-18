@@ -229,6 +229,36 @@ def test_span_builder_links_children_and_exports_jsonl(
     assert child.status == "OK"
 
 
+def test_span_builder_reuses_handle_and_reopens_after_close(
+    tmp_path: Path, monkeypatch
+) -> None:
+    trace_path = tmp_path / "traces.jsonl"
+    builder = SpanBuilder(trace_path)
+    original_open = Path.open
+    opened = 0
+
+    def counting_open(self, *args, **kwargs):
+        nonlocal opened
+        opened += 1
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    with builder.span("first"):
+        pass
+    with builder.span("second"):
+        pass
+    assert opened == 1
+
+    builder.close()
+    with builder.span("third"):
+        pass
+    assert opened == 2
+    builder.close()
+
+    lines = trace_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+
+
 def test_metrics_count_allowed_calls_once_and_denials_separately(
     tmp_path: Path,
 ) -> None:

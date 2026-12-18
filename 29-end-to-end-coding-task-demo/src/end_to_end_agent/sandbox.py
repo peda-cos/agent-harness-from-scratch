@@ -237,8 +237,6 @@ class Sandbox:
             try:
                 with os.fdopen(descriptor, "wb") as handle:
                     handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
                 os.replace(temporary_path, path)
             except BaseException:
                 temporary_path.unlink(missing_ok=True)

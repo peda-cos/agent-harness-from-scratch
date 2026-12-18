@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tracemalloc
 from collections.abc import Callable
 from pathlib import Path
 
@@ -30,6 +31,7 @@ ENV_SCRIPT = (
 BIG_STDOUT_SCRIPT = 'import sys\nsys.stdout.write("0123456789abcdef" * 512)\n'
 BIG_STDERR_SCRIPT = 'import sys\nsys.stderr.write("E" * 4096)\n'
 EXACT_SCRIPT = 'import sys\nsys.stdout.write("x" * 64)\n'
+HUGE_STDOUT_SCRIPT = 'import sys\nsys.stdout.write("x" * (8 * 1024 * 1024))\n'
 
 
 def test_success_and_nonzero_exit_are_captured(
@@ -175,6 +177,25 @@ def test_exact_limit_is_not_truncated(
 
     assert result.truncated is False
     assert result.stdout == "x" * 64
+
+
+def test_huge_stdout_is_captured_with_bounded_memory(
+    project_root: Path,
+    write_script: Callable[[str, str], Path],
+) -> None:
+    write_script("huge.py", HUGE_STDOUT_SCRIPT)
+    tracemalloc.start()
+    try:
+        result = Sandbox(
+            SandboxConfig(project_root=project_root, max_output_bytes=64)
+        ).run([sys.executable, "huge.py"])
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result.truncated is True
+    assert result.exit_code == 0
+    assert peak < 4 * 1024 * 1024
 
 
 def test_result_dict_is_json_serializable(

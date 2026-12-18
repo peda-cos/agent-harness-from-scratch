@@ -150,3 +150,33 @@ def test_non_serializable_attribute_returns_false(
     assert exporter.errors == 1
     assert "TypeError" in exporter.last_error
     assert "[otel] JSONL export failed" in capsys.readouterr().err
+
+
+def test_exporter_reuses_handle_and_reopens_after_close(
+    tmp_path: Path, monkeypatch
+) -> None:
+    trace_path = tmp_path / "traces.jsonl"
+    exporter = JSONLExporter(trace_path)
+    original_open = Path.open
+    opened = 0
+
+    def counting_open(self, *args, **kwargs):
+        nonlocal opened
+        opened += 1
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    with SpanBuilder(exporter).span("first"):
+        pass
+    with SpanBuilder(exporter).span("second"):
+        pass
+    assert opened == 1
+
+    exporter.close()
+    with SpanBuilder(exporter).span("third"):
+        pass
+    assert opened == 2
+    exporter.close()
+
+    lines = trace_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3

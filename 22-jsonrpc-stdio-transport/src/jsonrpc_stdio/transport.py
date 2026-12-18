@@ -26,6 +26,16 @@ NotificationErrorHandler: TypeAlias = Callable[[str, Params, BaseException], Non
 _MISSING: Final = object()
 
 
+def _is_utf8_encodable(text: str) -> bool:
+    if text.isascii():
+        return True
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class Request:
     """A client request that expects a response."""
@@ -87,11 +97,7 @@ def _coerce_rpc_id(value: object) -> tuple[RpcId, bool]:
     if isinstance(value, bool):
         return None, False
     if isinstance(value, str):
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError:
-            return None, False
-        return value, True
+        return (value, True) if _is_utf8_encodable(value) else (None, False)
     if isinstance(value, int):
         return value, True
     if isinstance(value, float) and math.isfinite(value):
@@ -109,11 +115,7 @@ def _extract_id(obj: dict[str, Any]) -> tuple[RpcId, bool, bool]:
 
 def _is_json_encodable(value: object) -> bool:
     if isinstance(value, str):
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError:
-            return False
-        return True
+        return _is_utf8_encodable(value)
     if isinstance(value, float):
         return math.isfinite(value)
     if isinstance(value, dict):

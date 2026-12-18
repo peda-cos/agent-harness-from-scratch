@@ -10,7 +10,7 @@ from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TextIO
 
 GEN_AI_OPERATION_NAME = "gen_ai.operation.name"
 GEN_AI_AGENT_NAME = "gen_ai.agent.name"
@@ -95,6 +95,7 @@ class SpanBuilder:
         self.export_path = Path(export_path) if export_path is not None else None
         self.spans: list[GenAISpan] = []
         self._stack: list[GenAISpan] = []
+        self._export_handle: TextIO | None = None
 
     @contextmanager
     def span(
@@ -151,15 +152,32 @@ class SpanBuilder:
     def _append_span_jsonl(self, span: GenAISpan) -> None:
         if self.export_path is None:
             return
-        self.export_path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(
             span.to_dict(),
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
         )
-        with self.export_path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        try:
+            if self._export_handle is None:
+                self.export_path.parent.mkdir(parents=True, exist_ok=True)
+                self._export_handle = self.export_path.open(
+                    "a", encoding="utf-8"
+                )
+            self._export_handle.write(line + "\n")
+            self._export_handle.flush()
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        handle = self._export_handle
+        self._export_handle = None
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                pass
 
 
 __all__ = [

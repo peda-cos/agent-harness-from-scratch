@@ -7,20 +7,24 @@ import re
 import shlex
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import BinaryIO, cast
 
 from .models import (
     DENIED_EXIT_CODE,
     TIMEOUT_EXIT_CODE,
+    TRUNCATION_MARKER,
     SandboxConfig,
     SandboxResult,
-    truncate_bytes,
 )
 
 SHELL_METACHARS = (";", "|", "&", ">", "<", "`", "$(", "\n", "\r")
+_SHELL_METACHAR_RE = re.compile(
+    "|".join(re.escape(meta) for meta in SHELL_METACHARS)
+)
 INLINE_CODE_FLAGS = frozenset({"-", "--eval", "--exec", "--print", "--run"})
 INLINE_CODE_PREFIXES = ("-c", "-e", "-m", "-p", "-r")
 SHELL_SEPARATORS = frozenset(
@@ -77,6 +81,65 @@ _ENV_ALLOWLIST = (
     "COMSPEC",
 )
 _POST_KILL_DRAIN_SECONDS = 1.0
+_READ_CHUNK_BYTES = 64 * 1024
+
+
+class _BoundedOutput:
+    """Retain only the bytes truncate_bytes would keep for one stream."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        marker_bytes = len(TRUNCATION_MARKER)
+        self._truncated_at_limit = limit <= marker_bytes
+        if self._truncated_at_limit:
+            self._head_limit = limit
+            self._head_bytes = limit
+            self._tail_limit = 0
+        else:
+            body = limit - marker_bytes
+            head = (body + 1) // 2
+            self._head_limit = limit
+            self._head_bytes = head
+            self._tail_limit = body - head
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._total = 0
+
+    def feed(self, chunk: bytes) -> None:
+        remaining = self._head_limit - len(self._head)
+        if remaining > 0:
+            self._head.extend(chunk[:remaining])
+        if self._tail_limit:
+            self._tail.extend(chunk)
+            if len(self._tail) > self._tail_limit:
+                del self._tail[: len(self._tail) - self._tail_limit]
+        self._total += len(chunk)
+
+    def finish(self) -> tuple[bytes, bool]:
+        if self._total <= self._limit:
+            return bytes(self._head), False
+        if self._truncated_at_limit:
+            return bytes(self._head[: self._limit]), True
+        tail = (
+            bytes(self._tail[-self._tail_limit :])
+            if self._tail_limit
+            else b""
+        )
+        return (
+            bytes(self._head[: self._head_bytes]) + TRUNCATION_MARKER + tail,
+            True,
+        )
+
+
+def _drain_stream(stream: BinaryIO, capture: _BoundedOutput) -> None:
+    try:
+        while True:
+            chunk = stream.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                return
+            capture.feed(chunk)
+    except (OSError, ValueError):
+        return
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,6 +435,8 @@ class Sandbox:
         if not isinstance(config, SandboxConfig):
             raise TypeError("config must be a SandboxConfig")
         self.config = config
+        self._root = str(config.project_root)
+        self._root_key = os.path.normcase(self._root)
 
     def run(
         self,
@@ -428,11 +493,22 @@ class Sandbox:
             if reason is not None:
                 return self._denied_result(reason, started)
 
-        resolved_cwd, reason = self._resolve_working_directory(cwd)
+        resolved_paths: dict[
+            tuple[str, str, str], tuple[str | None, str | None]
+        ] = {}
+        lexists_cache: dict[tuple[str, str], bool] = {}
+        resolved_cwd, reason = self._resolve_working_directory(
+            cwd, resolved_paths
+        )
         if resolved_cwd is None:
             return self._denied_result(reason or "invalid cwd", started)
 
-        reason = self._path_jail_violation(invocation.path_args, resolved_cwd)
+        reason = self._path_jail_violation(
+            invocation.path_args,
+            resolved_cwd,
+            resolved_paths,
+            lexists_cache,
+        )
         if reason is not None:
             return self._denied_result(reason, started)
 
@@ -557,9 +633,8 @@ class Sandbox:
 
     def _metachar_violation(self, tokens: Sequence[str]) -> str | None:
         for token in tokens:
-            for meta in SHELL_METACHARS:
-                if meta in token:
-                    return f"shell metacharacter in argument: {token!r}"
+            if _SHELL_METACHAR_RE.search(token) is not None:
+                return f"shell metacharacter in argument: {token!r}"
         return None
 
     def _directory_builtin_violation(
@@ -577,17 +652,24 @@ class Sandbox:
         return None
 
     def _resolve_working_directory(
-        self, cwd: str | os.PathLike[str] | None
+        self,
+        cwd: str | os.PathLike[str] | None,
+        resolved_paths: dict[
+            tuple[str, str, str], tuple[str | None, str | None]
+        ],
     ) -> tuple[str | None, str | None]:
         if cwd is None:
-            return str(self.config.project_root), None
+            return self._root, None
         raw, reason = _coerce_path_text(cwd)
         if raw is None:
             return None, reason
         if not raw:
             return None, "cwd cannot be empty"
         resolved, reason = self._resolve_jailed_path(
-            raw, str(self.config.project_root), label="cwd"
+            raw,
+            self._root,
+            label="cwd",
+            resolved_paths=resolved_paths,
         )
         if resolved is None:
             return None, reason
@@ -596,28 +678,58 @@ class Sandbox:
         return resolved, None
 
     def _resolve_jailed_path(
-        self, value: str, base: str, *, label: str
+        self,
+        value: str,
+        base: str,
+        *,
+        label: str,
+        resolved_paths: dict[
+            tuple[str, str, str], tuple[str | None, str | None]
+        ],
     ) -> tuple[str | None, str | None]:
+        memo_key = (label, base, value)
+        cached = resolved_paths.get(memo_key)
+        if cached is not None:
+            return cached
         expanded = self._expand_home_inside_root(value)
         if expanded is None:
-            return None, f"home-relative path {value!r} is not allowed"
-        candidate = expanded
-        if not os.path.isabs(candidate):
-            candidate = os.path.join(base, candidate)
-        resolved = os.path.realpath(candidate)
-        if not self._is_within_root(resolved):
-            return None, f"{label} {value!r} escapes project root: {resolved}"
-        return resolved, None
+            result: tuple[str | None, str | None] = (
+                None,
+                f"home-relative path {value!r} is not allowed",
+            )
+        else:
+            candidate = expanded
+            if not os.path.isabs(candidate):
+                candidate = os.path.join(base, candidate)
+            resolved = os.path.realpath(candidate)
+            if not self._is_within_root(resolved):
+                result = (
+                    None,
+                    f"{label} {value!r} escapes project root: {resolved}",
+                )
+            else:
+                result = (resolved, None)
+        resolved_paths[memo_key] = result
+        return result
 
     def _path_jail_violation(
-        self, path_args: Sequence[str], cwd: str
+        self,
+        path_args: Sequence[str],
+        cwd: str,
+        resolved_paths: dict[
+            tuple[str, str, str], tuple[str | None, str | None]
+        ],
+        lexists_cache: dict[tuple[str, str], bool],
     ) -> str | None:
         for arg in path_args:
             for value in self._path_candidates(arg):
-                if not self._is_path_argument(value, cwd):
+                if not self._is_path_argument(value, cwd, lexists_cache):
                     continue
                 _resolved, reason = self._resolve_jailed_path(
-                    value, cwd, label="path"
+                    value,
+                    cwd,
+                    label="path",
+                    resolved_paths=resolved_paths,
                 )
                 if reason is not None:
                     return reason
@@ -639,9 +751,14 @@ class Sandbox:
                 index = arg.find("..")
                 if index > 0:
                     values.append(arg[index:])
-        return tuple(values)
+        return tuple(dict.fromkeys(values))
 
-    def _is_path_argument(self, value: str, cwd: str) -> bool:
+    def _is_path_argument(
+        self,
+        value: str,
+        cwd: str,
+        lexists_cache: dict[tuple[str, str], bool],
+    ) -> bool:
         if not value:
             return False
         if value.startswith("~"):
@@ -658,10 +775,15 @@ class Sandbox:
             return True
         if os.altsep is not None and os.altsep in value:
             return True
-        return os.path.lexists(os.path.join(cwd, value))
+        memo_key = (cwd, value)
+        if memo_key in lexists_cache:
+            return lexists_cache[memo_key]
+        exists = os.path.lexists(os.path.join(cwd, value))
+        lexists_cache[memo_key] = exists
+        return exists
 
     def _expand_home_inside_root(self, value: str) -> str | None:
-        root = str(self.config.project_root)
+        root = self._root
         if value == "~":
             return root
         if value.startswith("~/"):
@@ -673,19 +795,18 @@ class Sandbox:
         return value
 
     def _is_within_root(self, path: str) -> bool:
-        root = str(self.config.project_root)
         try:
-            common = os.path.commonpath([root, path])
+            common = os.path.commonpath([self._root, path])
         except ValueError:
             return False
-        return os.path.normcase(common) == os.path.normcase(root)
+        return os.path.normcase(common) == self._root_key
 
     def _child_env(self, cwd: str) -> dict[str, str]:
         env = {
             key: os.environ[key] for key in _ENV_ALLOWLIST if key in os.environ
         }
         env.setdefault("PATH", os.defpath)
-        root = str(self.config.project_root)
+        root = self._root
         env["HOME"] = root
         env["TMPDIR"] = root
         env["TMP"] = root
@@ -727,27 +848,60 @@ class Sandbox:
                 started,
             )
 
+        limit = self.config.max_output_bytes
+        stdout_capture = _BoundedOutput(limit)
+        stderr_capture = _BoundedOutput(limit)
+        stdout_stream = proc.stdout
+        stderr_stream = proc.stderr
+        assert stdout_stream is not None and stderr_stream is not None
+        threads = [
+            threading.Thread(
+                target=_drain_stream,
+                args=(stdout_stream, stdout_capture),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=_drain_stream,
+                args=(stderr_stream, stderr_capture),
+                daemon=True,
+            ),
+        ]
+        for thread in threads:
+            thread.start()
+
         timed_out = False
         reason: str | None = None
         try:
-            stdout_bytes, stderr_bytes = proc.communicate(
-                timeout=self.config.timeout_seconds
-            )
+            proc.wait(timeout=self.config.timeout_seconds)
             exit_code = proc.returncode if proc.returncode is not None else 1
         except subprocess.TimeoutExpired:
             self._kill_process_group(proc)
-            stdout_bytes, stderr_bytes = self._drain_after_timeout(proc)
-            exit_code = TIMEOUT_EXIT_CODE
             timed_out = True
             reason = (
                 f"wall-clock timeout after "
                 f"{self.config.timeout_seconds:g}s"
             )
+            try:
+                proc.wait(timeout=_POST_KILL_DRAIN_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+            exit_code = TIMEOUT_EXIT_CODE
 
+        for thread in threads:
+            thread.join(timeout=_POST_KILL_DRAIN_SECONDS)
+        for stream in (stdout_stream, stderr_stream):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+        stdout_chunk, stdout_truncated = stdout_capture.finish()
+        stderr_chunk, stderr_truncated = stderr_capture.finish()
         return self._completed_result(
             exit_code,
-            stdout_bytes or b"",
-            stderr_bytes or b"",
+            stdout_chunk,
+            stderr_chunk,
+            stdout_truncated or stderr_truncated,
             timed_out,
             reason,
             started,
@@ -765,47 +919,21 @@ class Sandbox:
         except OSError:
             pass
 
-    def _drain_after_timeout(
-        self, proc: subprocess.Popen[bytes]
-    ) -> tuple[bytes, bytes]:
-        try:
-            stdout_bytes, stderr_bytes = proc.communicate(
-                timeout=_POST_KILL_DRAIN_SECONDS
-            )
-            return stdout_bytes or b"", stderr_bytes or b""
-        except subprocess.TimeoutExpired:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except (OSError, ValueError):
-                        pass
-            try:
-                proc.wait(timeout=_POST_KILL_DRAIN_SECONDS)
-            except subprocess.TimeoutExpired:
-                pass
-            return b"", b""
-
     def _completed_result(
         self,
         exit_code: int,
-        stdout_bytes: bytes,
-        stderr_bytes: bytes,
+        stdout_chunk: bytes,
+        stderr_chunk: bytes,
+        truncated: bool,
         timed_out: bool,
         reason: str | None,
         started: float,
     ) -> SandboxResult:
-        stdout_chunk, stdout_truncated = truncate_bytes(
-            stdout_bytes, self.config.max_output_bytes
-        )
-        stderr_chunk, stderr_truncated = truncate_bytes(
-            stderr_bytes, self.config.max_output_bytes
-        )
         return SandboxResult(
             exit_code=exit_code,
             stdout=stdout_chunk.decode("utf-8", errors="replace"),
             stderr=stderr_chunk.decode("utf-8", errors="replace"),
-            truncated=stdout_truncated or stderr_truncated,
+            truncated=truncated,
             timed_out=timed_out,
             denied=False,
             reason=reason,

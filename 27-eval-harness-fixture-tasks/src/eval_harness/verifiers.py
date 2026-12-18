@@ -200,8 +200,8 @@ def shell_exit_zero(
             cwd=scratch,
             env=_command_environment(scratch),
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             shell=False,
             start_new_session=(os.name == "posix"),
         )
@@ -209,7 +209,7 @@ def shell_exit_zero(
         raise FixtureError(f"cannot run verifier command {argv!r}: {exc}") from exc
 
     try:
-        process.communicate(timeout=timeout)
+        process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         _stop_process(process)
         return False
@@ -222,21 +222,15 @@ def shell_exit_zero(
 def _stop_process(process: subprocess.Popen[bytes]) -> None:
     _kill_process_group(process)
     try:
-        process.communicate(timeout=_POST_KILL_DRAIN_SECONDS)
+        process.wait(timeout=_POST_KILL_DRAIN_SECONDS)
     except (subprocess.TimeoutExpired, OSError, ValueError):
-        for stream in (process.stdout, process.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except (OSError, ValueError):
-                    pass
         try:
             process.kill()
         except OSError:
             pass
         try:
             process.wait(timeout=_POST_KILL_DRAIN_SECONDS)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, OSError, ValueError):
             pass
 
 

@@ -6,6 +6,7 @@ import asyncio
 import math
 import random
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
@@ -143,7 +144,7 @@ class Dispatcher:
         self._on_event = on_event
         self._semaphore = asyncio.Semaphore(self._max_concurrency)
         self._pending: dict[str, asyncio.Task[DispatchOutcome]] = {}
-        self._completed: dict[str, _CacheEntry] = {}
+        self._completed: OrderedDict[str, _CacheEntry] = OrderedDict()
 
     async def dispatch(
         self,
@@ -203,8 +204,6 @@ class Dispatcher:
         budget: Budget | None,
         key: str,
     ) -> DispatchOutcome:
-        self._purge_expired_cache_entries(self._clock())
-
         pending = self._pending.get(key)
         if pending is not None:
             outcome: DispatchOutcome = await asyncio.shield(pending)
@@ -248,20 +247,15 @@ class Dispatcher:
 
     def _store_cache_entry(self, key: str, outcome: Ok) -> None:
         now = self._clock()
-        self._purge_expired_cache_entries(now)
+        while self._completed:
+            first_key = next(iter(self._completed))
+            expires_at, _existing = self._completed[first_key]
+            if expires_at > now:
+                break
+            self._completed.popitem(last=False)
         self._completed[key] = (now + self._cache_ttl, outcome)
         while len(self._completed) > self._max_cache_entries:
-            oldest = next(iter(self._completed))
-            del self._completed[oldest]
-
-    def _purge_expired_cache_entries(self, now: float) -> None:
-        expired = [
-            key
-            for key, (expires_at, _outcome) in self._completed.items()
-            if expires_at <= now
-        ]
-        for key in expired:
-            del self._completed[key]
+            self._completed.popitem(last=False)
 
     async def _run_with_retries(
         self,
@@ -282,16 +276,17 @@ class Dispatcher:
                     )
 
                 attempts += 1
-                self._emit_event(
-                    {
-                        "event": "dispatch.attempt",
-                        "tool": record.name,
-                        "attempt": attempts,
-                        "max_attempts": self._max_attempts,
-                        "timeout_ms": timeout_ms,
-                        "idempotency_key": idempotency_key,
-                    }
-                )
+                if self._on_event is not None:
+                    self._on_event(
+                        {
+                            "event": "dispatch.attempt",
+                            "tool": record.name,
+                            "attempt": attempts,
+                            "max_attempts": self._max_attempts,
+                            "timeout_ms": timeout_ms,
+                            "idempotency_key": idempotency_key,
+                        }
+                    )
                 attempt = await self._invoke_attempt(
                     record, args, timeout_ms, attempts
                 )
@@ -307,16 +302,17 @@ class Dispatcher:
                 )
 
             delay = self._retry_delay(attempts)
-            self._emit_event(
-                {
-                    "event": "dispatch.retry",
-                    "tool": record.name,
-                    "attempt": attempts,
-                    "next_attempt": attempts + 1,
-                    "delay_s": delay,
-                    "kind": failure.kind,
-                }
-            )
+            if self._on_event is not None:
+                self._on_event(
+                    {
+                        "event": "dispatch.retry",
+                        "tool": record.name,
+                        "attempt": attempts,
+                        "next_attempt": attempts + 1,
+                        "delay_s": delay,
+                        "kind": failure.kind,
+                    }
+                )
             await self._sleep(delay)
 
     async def _invoke_attempt(
@@ -357,10 +353,6 @@ class Dispatcher:
     def _retry_delay(self, attempts: int) -> float:
         growth = float(4 ** (attempts - 1))
         return self._base_delay * growth * (1 + 0.5 * self._jitter())
-
-    def _emit_event(self, event: dict[str, object]) -> None:
-        if self._on_event is not None:
-            self._on_event(event)
 
     @staticmethod
     def _make_dispatch_error(

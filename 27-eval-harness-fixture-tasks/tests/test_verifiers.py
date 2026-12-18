@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -128,6 +129,26 @@ def test_shell_exit_zero_times_out(tmp_path: Path) -> None:
         "import time\ntime.sleep(5)\n", encoding="utf-8"
     )
     assert shell_exit_zero(task, scratch, task.params) is False
+
+
+def test_shell_exit_zero_discards_large_output(tmp_path: Path) -> None:
+    task, scratch = _make_task(
+        tmp_path,
+        "shell_exit_zero",
+        {"command": ["{python}", "huge.py"]},
+    )
+    (scratch / "huge.py").write_text(
+        "print('x' * (8 * 1024 * 1024))\n", encoding="utf-8"
+    )
+    tracemalloc.start()
+    try:
+        passed = shell_exit_zero(task, scratch, task.params)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert passed is True
+    assert peak < 4 * 1024 * 1024
 
 
 def test_shell_exit_zero_rejects_unsafe_or_invalid_commands(

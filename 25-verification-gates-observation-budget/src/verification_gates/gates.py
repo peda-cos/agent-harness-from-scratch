@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -96,13 +95,7 @@ class RegexGate:
 
     def evaluate(self, call: ToolCall, ctx: GateContext) -> GateDecision:
         del ctx
-        payload = json.dumps(
-            call.to_dict()["arguments"],
-            sort_keys=True,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
+        payload = call._serialized_arguments_json()
         for rule, pattern in zip(self.rules, self._patterns, strict=True):
             if pattern.search(payload):
                 return GateDecision.deny(

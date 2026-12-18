@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -16,6 +16,7 @@ class ToolCall:
     name: str
     _arguments: Mapping[str, object]
     observed_turn: int | None
+    _arguments_json: str = field(init=False, repr=False, compare=False)
 
     def __init__(
         self,
@@ -36,7 +37,7 @@ class ToolCall:
             raise ValueError("arguments must be a mapping with string keys")
         copied = copy.deepcopy(dict(arguments))
         try:
-            json.dumps(
+            serialized = json.dumps(
                 copied,
                 sort_keys=True,
                 ensure_ascii=False,
@@ -59,11 +60,15 @@ class ToolCall:
         object.__setattr__(self, "turn", turn)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "_arguments", copied)
+        object.__setattr__(self, "_arguments_json", serialized)
         object.__setattr__(self, "observed_turn", observed_turn)
 
     @property
     def arguments(self) -> Mapping[str, object]:
         return copy.deepcopy(dict(self._arguments))
+
+    def _serialized_arguments_json(self) -> str:
+        return self._arguments_json
 
     def to_dict(self) -> dict[str, object]:
         return {

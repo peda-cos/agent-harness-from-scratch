@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left
 from collections.abc import Mapping
 
 DEFAULT_LATENCY_BUCKETS = (
@@ -48,6 +49,13 @@ def _histogram_family_names(name: str) -> frozenset[str]:
 def _freeze_labels(labels: Mapping[str, str] | None) -> FrozenLabels:
     if not labels:
         return ()
+    if len(labels) == 1:
+        key, value = next(iter(labels.items()))
+        if not isinstance(key, str) or not _NAME_RE.fullmatch(key):
+            raise ValueError(f"invalid label name: {key!r}")
+        if not isinstance(value, str):
+            raise TypeError(f"label value for {key!r} must be a string")
+        return ((key, value),)
     pairs: list[tuple[str, str]] = []
     for key, value in labels.items():
         if not isinstance(key, str) or not _NAME_RE.fullmatch(key):
@@ -79,6 +87,9 @@ class Counter:
     def value(self, labels: Mapping[str, str] | None = None) -> int:
         return self._values.get(_freeze_labels(labels), 0)
 
+    def _value_for(self, labels: FrozenLabels) -> int:
+        return self._values.get(labels, 0)
+
     def label_sets(self) -> tuple[FrozenLabels, ...]:
         return tuple(sorted(self._values))
 
@@ -107,6 +118,9 @@ class Histogram:
         self.help_text = help_text
         self.buckets = tuple(bounds)
         self._samples: dict[FrozenLabels, list[float]] = {}
+        self._counts: dict[FrozenLabels, int] = {}
+        self._sums: dict[FrozenLabels, float] = {}
+        self._bucket_hits: dict[FrozenLabels, list[int]] = {}
 
     def observe(
         self,
@@ -118,27 +132,47 @@ class Histogram:
         value = float(value_ms)
         if not math.isfinite(value) or value < 0:
             raise ValueError("histogram observations must be finite and non-negative")
-        self._samples.setdefault(
-            _freeze_histogram_labels(labels), []
-        ).append(value)
+        key = _freeze_histogram_labels(labels)
+        samples = self._samples.get(key)
+        if samples is None:
+            samples = []
+            self._samples[key] = samples
+            self._bucket_hits[key] = [0] * (len(self.buckets) + 1)
+        samples.append(value)
+        self._counts[key] = self._counts.get(key, 0) + 1
+        self._sums[key] = self._sums.get(key, 0.0) + value
+        bucket_index = bisect_left(self.buckets, value)
+        self._bucket_hits[key][bucket_index] += 1
 
     def samples(self, labels: Mapping[str, str] | None = None) -> tuple[float, ...]:
         return tuple(self._samples.get(_freeze_histogram_labels(labels), []))
 
     def count(self, labels: Mapping[str, str] | None = None) -> int:
-        return len(self._samples.get(_freeze_histogram_labels(labels), []))
+        return self._counts.get(_freeze_histogram_labels(labels), 0)
 
     def total(self, labels: Mapping[str, str] | None = None) -> float:
-        return float(sum(self._samples.get(_freeze_histogram_labels(labels), [])))
+        return self._sums.get(_freeze_histogram_labels(labels), 0.0)
 
     def bucket_counts(
         self,
         labels: Mapping[str, str] | None = None,
     ) -> tuple[int, ...]:
-        samples = self._samples.get(_freeze_histogram_labels(labels), [])
-        counts = [sum(1 for sample in samples if sample <= bound) for bound in self.buckets]
-        counts.append(len(samples))
-        return tuple(counts)
+        return self._summary(_freeze_histogram_labels(labels))[0]
+
+    def _summary(
+        self, labels: FrozenLabels
+    ) -> tuple[tuple[int, ...], float, int]:
+        hits = self._bucket_hits.get(labels)
+        count = self._counts.get(labels, 0)
+        if hits is None:
+            return (0,) * (len(self.buckets) + 1), 0.0, 0
+        counts: list[int] = []
+        running = 0
+        for hit in hits[:-1]:
+            running += hit
+            counts.append(running)
+        counts.append(count)
+        return tuple(counts), self._sums.get(labels, 0.0), count
 
     def label_sets(self) -> tuple[FrozenLabels, ...]:
         return tuple(sorted(self._samples))
@@ -148,14 +182,12 @@ class MetricsRegistry:
     def __init__(self) -> None:
         self.counters: dict[str, Counter] = {}
         self.histograms: dict[str, Histogram] = {}
+        self._histogram_families: set[str] = set()
 
     def counter(self, name: str, help_text: str = "") -> Counter:
         if name in self.histograms:
             raise ValueError(f"{name!r} is already registered as a histogram")
-        if any(
-            name in _histogram_family_names(histogram_name)
-            for histogram_name in self.histograms
-        ):
+        if name in self._histogram_families:
             raise ValueError(
                 f"{name!r} conflicts with a registered histogram family"
             )
@@ -184,7 +216,10 @@ class MetricsRegistry:
                 raise ValueError(
                     f"{name!r} is already registered with different help text"
                 )
-            if existing.buckets != tuple(float(bound) for bound in buckets):
+            if len(buckets) != len(existing.buckets) or any(
+                float(bound) != current
+                for bound, current in zip(buckets, existing.buckets)
+            ):
                 raise ValueError(
                     f"{name!r} is already registered with different buckets"
                 )
@@ -194,10 +229,7 @@ class MetricsRegistry:
             family
             for family in families
             if family in self.counters
-            or any(
-                family in _histogram_family_names(other)
-                for other in self.histograms
-            )
+            or family in self._histogram_families
         }
         if collisions:
             raise ValueError(
@@ -206,6 +238,7 @@ class MetricsRegistry:
             )
         histogram = Histogram(name, help_text, buckets)
         self.histograms[name] = histogram
+        self._histogram_families.update(families)
         return histogram
 
 
@@ -259,7 +292,7 @@ def _render_counter_family(name: str, counter: Counter) -> str | None:
     for labels in label_sets:
         lines.append(
             _format_prometheus_sample(
-                name, labels, str(counter.value(dict(labels)))
+                name, labels, str(counter._value_for(labels))
             )
         )
     return "\n".join(lines)
@@ -273,14 +306,13 @@ def _render_histogram_family(
         return None
     lines = _metric_header(name, histogram.help_text, "histogram")
     for labels in label_sets:
-        values = dict(labels)
-        counts = histogram.bucket_counts(values)
-        for bound, count in zip(histogram.buckets, counts[:-1]):
+        counts, total, count = histogram._summary(labels)
+        for bound, bucket_count in zip(histogram.buckets, counts[:-1]):
             lines.append(
                 _format_prometheus_sample(
                     f"{name}_bucket",
                     labels,
-                    str(count),
+                    str(bucket_count),
                     ("le", _format_bound(bound)),
                 )
             )
@@ -296,12 +328,12 @@ def _render_histogram_family(
             _format_prometheus_sample(
                 f"{name}_sum",
                 labels,
-                format(histogram.total(values), ".17g"),
+                format(total, ".17g"),
             )
         )
         lines.append(
             _format_prometheus_sample(
-                f"{name}_count", labels, str(histogram.count(values))
+                f"{name}_count", labels, str(count)
             )
         )
     return "\n".join(lines)

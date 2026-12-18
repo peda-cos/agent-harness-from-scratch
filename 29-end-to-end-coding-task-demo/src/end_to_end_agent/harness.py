@@ -478,43 +478,46 @@ class AgentRun:
             GEN_AI_AGENT_NAME: AGENT_NAME,
             "agent.task": "fix-fizzbuzz-off-by-one",
         }
-        with runtime.spans.span(
-            f"invoke_agent {AGENT_NAME}",
-            root_attributes,
-        ) as root:
-            steps, failure_reason = self._drive_policy(
-                policy, runtime.dispatcher
-            )
-            policy_success = (
-                policy.state == "SUCCESS" and failure_reason is None
-            )
-            if not policy_success and failure_reason is None:
-                failure_reason = (
-                    policy.failure_reason
-                    or f"policy halted in state {policy.state}"
+        try:
+            with runtime.spans.span(
+                f"invoke_agent {AGENT_NAME}",
+                root_attributes,
+            ) as root:
+                steps, failure_reason = self._drive_policy(
+                    policy, runtime.dispatcher
                 )
-            report = AgentRunReport(
-                success=False,
-                policy_success=policy_success,
-                final_state=policy.state,
-                failure_reason=failure_reason,
-                steps=tuple(steps),
-                gate_denials=sum(
-                    1 for step in steps if step.status == "gate_denied"
-                ),
-                observation_tokens=runtime.ledger.cumulative(),
-                limits=runtime.limits,
-                metrics=runtime.metrics,
-                spans=tuple(runtime.spans.spans),
-                root_span_id=root.span_id,
-                trace_id=runtime.spans.trace_id,
-                trace_path=runtime.spans.export_path,
-                eval_report=None,
-            )
-            self._evaluate_report(report, policy_success)
-            self._annotate_root_span(root, report, failure_reason)
-        report.spans = tuple(runtime.spans.spans)
-        return report
+                policy_success = (
+                    policy.state == "SUCCESS" and failure_reason is None
+                )
+                if not policy_success and failure_reason is None:
+                    failure_reason = (
+                        policy.failure_reason
+                        or f"policy halted in state {policy.state}"
+                    )
+                report = AgentRunReport(
+                    success=False,
+                    policy_success=policy_success,
+                    final_state=policy.state,
+                    failure_reason=failure_reason,
+                    steps=tuple(steps),
+                    gate_denials=sum(
+                        1 for step in steps if step.status == "gate_denied"
+                    ),
+                    observation_tokens=runtime.ledger.cumulative(),
+                    limits=runtime.limits,
+                    metrics=runtime.metrics,
+                    spans=tuple(runtime.spans.spans),
+                    root_span_id=root.span_id,
+                    trace_id=runtime.spans.trace_id,
+                    trace_path=runtime.spans.export_path,
+                    eval_report=None,
+                )
+                self._evaluate_report(report, policy_success)
+                self._annotate_root_span(root, report, failure_reason)
+            report.spans = tuple(runtime.spans.spans)
+            return report
+        finally:
+            runtime.spans.close()
 
 
 __all__ = [
