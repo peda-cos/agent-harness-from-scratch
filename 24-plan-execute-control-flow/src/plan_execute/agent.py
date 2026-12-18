@@ -22,10 +22,8 @@ DEFAULT_MAX_STEPS = 12
 DEFAULT_MAX_REPLANS = 5
 
 
-def _validate_limit(name: str, value: int) -> None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be a non-negative integer")
-    if value < 0:
+def _require_non_negative_int(name: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer")
 
 
@@ -40,15 +38,15 @@ class PlanExecuteAgent:
         max_steps: int = DEFAULT_MAX_STEPS,
         max_replans: int = DEFAULT_MAX_REPLANS,
     ) -> None:
-        _validate_limit("max_steps", max_steps)
-        _validate_limit("max_replans", max_replans)
+        _require_non_negative_int("max_steps", max_steps)
+        _require_non_negative_int("max_replans", max_replans)
         self._planner = planner
         self._dispatcher = dispatcher
         self.max_steps = max_steps
         self.max_replans = max_replans
 
     @staticmethod
-    def _session_event(
+    def _build_session_event(
         event: str,
         status: SessionStatus,
         reason: SessionReason,
@@ -63,6 +61,110 @@ class PlanExecuteAgent:
             "replans_used": replans_used,
         }
 
+    def _finish(
+        self,
+        status: SessionStatus,
+        reason: SessionReason,
+        history: list[Step],
+        revisions: list[PlanDiff],
+        events: list[Event],
+        steps_used: int,
+        replans_used: int,
+    ) -> SessionResult:
+        event_name = (
+            "session.completed" if status == "completed" else "session.failed"
+        )
+        events.append(
+            self._build_session_event(
+                event_name,
+                status,
+                reason,
+                steps_used,
+                replans_used,
+            )
+        )
+        return SessionResult(
+            status=status,
+            reason=reason,
+            history=history,
+            revisions=revisions,
+            events=events,
+        )
+
+    def _execute_step(
+        self, step: Step, revision: int, events: list[Event]
+    ) -> tuple[Step, str | None]:
+        started: Event = {
+            "event": "step.started",
+            "revision": revision,
+            "step_id": step.id,
+            "tool_name": step.tool_name,
+            "args": copy.deepcopy(step.args),
+            "expected_outcome": step.expected_outcome,
+        }
+        events.append(started)
+
+        try:
+            value = self._dispatcher.dispatch(
+                step.tool_name, copy.deepcopy(step.args)
+            )
+        except Exception as exc:
+            message = str(exc).strip() or type(exc).__name__
+            executed = replace(
+                step,
+                result=None,
+                error=message,
+                _executed=True,
+            )
+            events.append(
+                {
+                    **started,
+                    "event": "step.failed",
+                    "error": message,
+                }
+            )
+            return executed, message
+
+        executed = replace(
+            step,
+            result=value,
+            error=None,
+            _executed=True,
+        )
+        events.append(
+            {
+                **started,
+                "event": "step.succeeded",
+                "result": value,
+            }
+        )
+        return executed, None
+
+    def _replan(
+        self,
+        goal: str,
+        history: list[Step],
+        last_error: str,
+        old_remaining: list[Step],
+        revision: int,
+        events: list[Event],
+    ) -> tuple[list[Step], int, PlanDiff]:
+        new_plan = list(self._planner(goal, list(history), last_error))
+        validate_plan(new_plan)
+        next_revision = revision + 1
+        diff = diff_plans(old_remaining, new_plan)
+        events.append(
+            {
+                "event": "plan.diff",
+                "revision": next_revision,
+                "removed": list(diff.removed),
+                "added": list(diff.added),
+                "revised": list(diff.revised),
+                "trigger_error": last_error,
+            }
+        )
+        return new_plan, next_revision, diff
+
     def run(self, goal: str) -> SessionResult:
         history: list[Step] = []
         revisions: list[PlanDiff] = []
@@ -76,21 +178,14 @@ class PlanExecuteAgent:
 
         while True:
             if not plan:
-                events.append(
-                    self._session_event(
-                        "session.failed",
-                        "failed",
-                        "no_plan",
-                        steps_used,
-                        replans_used,
-                    )
-                )
-                return SessionResult(
-                    status="failed",
-                    reason="no_plan",
-                    history=history,
-                    revisions=revisions,
-                    events=events,
+                return self._finish(
+                    "failed",
+                    "no_plan",
+                    history,
+                    revisions,
+                    events,
+                    steps_used,
+                    replans_used,
                 )
 
             events.append(
@@ -107,150 +202,71 @@ class PlanExecuteAgent:
 
             for index, step in enumerate(plan):
                 if steps_used >= self.max_steps:
-                    events.append(
-                        self._session_event(
-                            "session.failed",
-                            "failed",
-                            "step_budget",
-                            steps_used,
-                            replans_used,
-                        )
-                    )
-                    return SessionResult(
-                        status="failed",
-                        reason="step_budget",
-                        history=history,
-                        revisions=revisions,
-                        events=events,
-                    )
-
-                started: Event = {
-                    "event": "step.started",
-                    "revision": revision,
-                    "step_id": step.id,
-                    "tool_name": step.tool_name,
-                    "args": copy.deepcopy(step.args),
-                    "expected_outcome": step.expected_outcome,
-                }
-                events.append(started)
-                steps_used += 1
-
-                try:
-                    value = self._dispatcher.dispatch(
-                        step.tool_name, copy.deepcopy(step.args)
-                    )
-                except Exception as exc:
-                    message = str(exc).strip() or type(exc).__name__
-                    executed = replace(
-                        step,
-                        result=None,
-                        error=message,
-                        _executed=True,
-                    )
-                    history.append(executed)
-                    events.append(
-                        {
-                            **started,
-                            "event": "step.failed",
-                            "error": message,
-                        }
-                    )
-                    failed_index = index
-                    last_error = message
-                    break
-
-                executed = replace(
-                    step,
-                    result=value,
-                    error=None,
-                    _executed=True,
-                )
-                history.append(executed)
-                events.append(
-                    {
-                        **started,
-                        "event": "step.succeeded",
-                        "result": value,
-                    }
-                )
-
-            if failed_index is None:
-                events.append(
-                    self._session_event(
-                        "session.completed",
-                        "completed",
-                        "goal_met",
+                    return self._finish(
+                        "failed",
+                        "step_budget",
+                        history,
+                        revisions,
+                        events,
                         steps_used,
                         replans_used,
                     )
-                )
-                return SessionResult(
-                    status="completed",
-                    reason="goal_met",
-                    history=history,
-                    revisions=revisions,
-                    events=events,
+
+                steps_used += 1
+                executed, error = self._execute_step(step, revision, events)
+                history.append(executed)
+                if error is not None:
+                    failed_index = index
+                    last_error = error
+                    break
+
+            if failed_index is None:
+                return self._finish(
+                    "completed",
+                    "goal_met",
+                    history,
+                    revisions,
+                    events,
+                    steps_used,
+                    replans_used,
                 )
 
             if steps_used >= self.max_steps:
-                events.append(
-                    self._session_event(
-                        "session.failed",
-                        "failed",
-                        "step_budget",
-                        steps_used,
-                        replans_used,
-                    )
-                )
-                return SessionResult(
-                    status="failed",
-                    reason="step_budget",
-                    history=history,
-                    revisions=revisions,
-                    events=events,
+                return self._finish(
+                    "failed",
+                    "step_budget",
+                    history,
+                    revisions,
+                    events,
+                    steps_used,
+                    replans_used,
                 )
 
             if replans_used >= self.max_replans:
-                events.append(
-                    self._session_event(
-                        "session.failed",
-                        "failed",
-                        "replan_budget",
-                        steps_used,
-                        replans_used,
-                    )
-                )
-                return SessionResult(
-                    status="failed",
-                    reason="replan_budget",
-                    history=history,
-                    revisions=revisions,
-                    events=events,
+                return self._finish(
+                    "failed",
+                    "replan_budget",
+                    history,
+                    revisions,
+                    events,
+                    steps_used,
+                    replans_used,
                 )
 
             if last_error is None:
                 raise RuntimeError("internal failure without an error message")
 
             old_remaining = plan[failed_index:]
-            new_plan = list(
-                self._planner(goal, list(history), last_error)
+            plan, revision, diff = self._replan(
+                goal,
+                history,
+                last_error,
+                old_remaining,
+                revision,
+                events,
             )
-            validate_plan(new_plan)
             replans_used += 1
-            revision += 1
-            diff = diff_plans(old_remaining, new_plan)
             revisions.append(diff)
-            events.append(
-                {
-                    "event": "plan.diff",
-                    "revision": revision,
-                    "removed": list(diff.removed),
-                    "added": list(diff.added),
-                    "revised": list(diff.revised),
-                    "trigger_error": last_error,
-                }
-            )
-            plan = new_plan
 
 
 __all__ = ["DEFAULT_MAX_REPLANS", "DEFAULT_MAX_STEPS", "PlanExecuteAgent"]

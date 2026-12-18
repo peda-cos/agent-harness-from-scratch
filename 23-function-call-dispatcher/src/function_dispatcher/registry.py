@@ -114,34 +114,26 @@ def _check_positive_int(value: object, label: str) -> int:
     return value
 
 
-def _check_schema(schema: Mapping[str, object]) -> dict[str, object]:
-    root = dict(schema)
-    unknown = set(root) - {"type", "required", "properties"}
-    if unknown:
-        raise ValueError(f"unsupported schema keyword: {sorted(unknown)[0]}")
-    if root.get("type") != "object":
-        raise ValueError('schema type must be "object"')
-
-    required_raw = root.get("required", [])
-    if not isinstance(required_raw, Sequence) or isinstance(
-        required_raw, (str, bytes)
-    ):
+def _check_required_names(value: object) -> list[str]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
         raise ValueError("required must be a sequence of names")
     required: list[str] = []
     seen: set[str] = set()
-    for item in required_raw:
+    for item in value:
         if not isinstance(item, str):
             raise ValueError("required names must be strings")
         if item in seen:
             raise ValueError(f"duplicate required name: {item}")
         seen.add(item)
         required.append(item)
+    return required
 
-    properties_raw = root.get("properties", {})
-    if not isinstance(properties_raw, Mapping):
+
+def _check_property_schemas(value: object) -> dict[str, object]:
+    if not isinstance(value, Mapping):
         raise ValueError("properties must be a mapping")
     properties: dict[str, object] = {}
-    for prop_name, prop_schema in properties_raw.items():
+    for prop_name, prop_schema in value.items():
         if not isinstance(prop_name, str):
             raise ValueError("property names must be strings")
         if not isinstance(prop_schema, Mapping):
@@ -158,7 +150,19 @@ def _check_schema(schema: Mapping[str, object]) -> dict[str, object]:
                 f"property {prop_name!r} has unsupported type {type_name!r}"
             )
         properties[prop_name] = {"type": type_name}
+    return properties
 
+
+def _check_schema(schema: Mapping[str, object]) -> dict[str, object]:
+    root = dict(schema)
+    unknown = set(root) - {"type", "required", "properties"}
+    if unknown:
+        raise ValueError(f"unsupported schema keyword: {sorted(unknown)[0]}")
+    if root.get("type") != "object":
+        raise ValueError('schema type must be "object"')
+
+    required = _check_required_names(root.get("required", []))
+    properties = _check_property_schemas(root.get("properties", {}))
     normalized: dict[str, object] = {
         "type": "object",
         "required": required,

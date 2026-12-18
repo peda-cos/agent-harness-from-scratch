@@ -10,7 +10,7 @@ import subprocess
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import cast
 
 from .models import (
     DENIED_EXIT_CODE,
@@ -90,8 +90,20 @@ class _Invocation:
     shell: bool
 
 
-def _is_bool(value: object) -> bool:
+def _is_runtime_bool(value: object) -> bool:
     return isinstance(value, bool)
+
+
+def _coerce_path_text(value: object) -> tuple[str | None, str | None]:
+    try:
+        raw = os.fspath(
+            cast(str | bytes | os.PathLike[str] | os.PathLike[bytes], value)
+        )
+    except TypeError:
+        return None, "cwd must be a string or path-like object"
+    if not isinstance(raw, str):
+        return None, "cwd must be a string or path-like object"
+    return raw, None
 
 
 def _command_name(value: str) -> str:
@@ -116,6 +128,21 @@ def _is_interpreter(name: str, block: frozenset[str]) -> bool:
 
 def _is_inline_flag(token: str) -> bool:
     return token in INLINE_CODE_FLAGS or token.startswith(INLINE_CODE_PREFIXES)
+
+
+def _string_sequence(argv: object) -> tuple[list[str] | None, str | None]:
+    if isinstance(argv, (bytes, bytearray)) or not isinstance(argv, Sequence):
+        return None, "argv must be a sequence of strings"
+    if len(argv) == 0:
+        return None, "argv cannot be empty"
+    tokens: list[str] = []
+    for entry in argv:
+        if not isinstance(entry, str):
+            return None, "argv entries must be strings"
+        if "\x00" in entry:
+            return None, "argument contains a NUL byte"
+        tokens.append(entry)
+    return tokens, None
 
 
 def _prepare_shell_command(command: str) -> str:
@@ -354,51 +381,62 @@ class Sandbox:
         cwd: str | os.PathLike[str] | None = None,
     ) -> SandboxResult:
         started = time.perf_counter()
-        if not _is_bool(shell):
-            return self._deny("shell must be a boolean", started)
+        if not _is_runtime_bool(shell):
+            return self._denied_result("shell must be a boolean", started)
 
         invocation, reason = self._normalize(argv, shell)
         if invocation is None:
-            return self._deny(reason or "invalid invocation", started)
+            return self._denied_result(reason or "invalid invocation", started)
 
-        reason = self._check_executable_denylist(
+        positions, wrapper_reason = _expanded_command_positions(
+            invocation.tokens, invocation.command_positions
+        )
+        if wrapper_reason is not None:
+            reason = (
+                f"{wrapper_reason} in shell command"
+                if invocation.shell
+                else wrapper_reason
+            )
+            return self._denied_result(reason, started)
+
+        reason = self._denylist_violation(
             invocation.tokens,
-            invocation.command_positions,
+            positions,
             shell=invocation.shell,
         )
         if reason is not None:
-            return self._deny(reason, started)
+            return self._denied_result(reason, started)
 
-        reason = self._check_argv_interpreter(
+        reason = self._interpreter_violation(
             invocation.tokens,
-            invocation.command_positions,
+            positions,
             shell=invocation.shell,
         )
         if reason is not None:
-            return self._deny(reason, started)
+            return self._denied_result(reason, started)
 
         if invocation.shell:
-            reason = self._check_shell_directory_builtins(
+            reason = self._directory_builtin_violation(
                 invocation.tokens,
-                invocation.command_positions,
+                positions,
             )
             if reason is not None:
-                return self._deny(reason, started)
+                return self._denied_result(reason, started)
 
         if not invocation.shell:
-            reason = self._check_shell_metachars(invocation.tokens)
+            reason = self._metachar_violation(invocation.tokens)
             if reason is not None:
-                return self._deny(reason, started)
+                return self._denied_result(reason, started)
 
-        resolved_cwd, reason = self._resolve_cwd(cwd)
+        resolved_cwd, reason = self._resolve_working_directory(cwd)
         if resolved_cwd is None:
-            return self._deny(reason or "invalid cwd", started)
+            return self._denied_result(reason or "invalid cwd", started)
 
-        reason = self._check_path_jail(invocation.path_args, resolved_cwd)
+        reason = self._path_jail_violation(invocation.path_args, resolved_cwd)
         if reason is not None:
-            return self._deny(reason, started)
+            return self._denied_result(reason, started)
 
-        return self._spawn(invocation, resolved_cwd, started)
+        return self._spawn_process(invocation, resolved_cwd, started)
 
     def _normalize(
         self, argv: object, shell: bool
@@ -412,17 +450,9 @@ class Sandbox:
     ) -> tuple[_Invocation | None, str | None]:
         if isinstance(argv, str):
             return None, "argv must be a sequence of strings"
-        if isinstance(argv, (bytes, bytearray)) or not isinstance(argv, Sequence):
-            return None, "argv must be a sequence of strings"
-        if len(argv) == 0:
-            return None, "argv cannot be empty"
-        tokens: list[str] = []
-        for entry in argv:
-            if not isinstance(entry, str):
-                return None, "argv entries must be strings"
-            if "\x00" in entry:
-                return None, "argument contains a NUL byte"
-            tokens.append(entry)
+        tokens, reason = _string_sequence(argv)
+        if tokens is None:
+            return None, reason
         if not tokens[0]:
             return None, "executable name cannot be empty"
         return (
@@ -446,19 +476,9 @@ class Sandbox:
                 return None, "argument contains a NUL byte"
             command = argv
         else:
-            if isinstance(argv, (bytes, bytearray)) or not isinstance(
-                argv, Sequence
-            ):
-                return None, "argv must be a sequence of strings"
-            if len(argv) == 0:
-                return None, "argv cannot be empty"
-            entries: list[str] = []
-            for entry in argv:
-                if not isinstance(entry, str):
-                    return None, "argv entries must be strings"
-                if "\x00" in entry:
-                    return None, "argument contains a NUL byte"
-                entries.append(entry)
+            entries, reason = _string_sequence(argv)
+            if entries is None:
+                return None, reason
             if len(entries) == 1:
                 command = entries[0]
                 if not command:
@@ -491,20 +511,13 @@ class Sandbox:
             None,
         )
 
-    def _check_executable_denylist(
+    def _denylist_violation(
         self,
         tokens: Sequence[str],
-        command_positions: Sequence[int],
+        positions: Sequence[int],
         *,
         shell: bool,
     ) -> str | None:
-        positions, wrapper_reason = _expanded_command_positions(
-            tokens, command_positions
-        )
-        if wrapper_reason is not None:
-            if shell:
-                wrapper_reason += " in shell command"
-            return wrapper_reason
         for position in positions:
             if position >= len(tokens):
                 continue
@@ -516,20 +529,13 @@ class Sandbox:
                 return reason
         return None
 
-    def _check_argv_interpreter(
+    def _interpreter_violation(
         self,
         tokens: Sequence[str],
-        command_positions: Sequence[int],
+        positions: Sequence[int],
         *,
         shell: bool,
     ) -> str | None:
-        positions, wrapper_reason = _expanded_command_positions(
-            tokens, command_positions
-        )
-        if wrapper_reason is not None:
-            if shell:
-                wrapper_reason += " in shell command"
-            return wrapper_reason
         for position in positions:
             if position >= len(tokens):
                 continue
@@ -549,21 +555,16 @@ class Sandbox:
                 index += 1
         return None
 
-    def _check_shell_metachars(self, tokens: Sequence[str]) -> str | None:
+    def _metachar_violation(self, tokens: Sequence[str]) -> str | None:
         for token in tokens:
             for meta in SHELL_METACHARS:
                 if meta in token:
                     return f"shell metacharacter in argument: {token!r}"
         return None
 
-    def _check_shell_directory_builtins(
-        self, tokens: Sequence[str], command_positions: Sequence[int]
+    def _directory_builtin_violation(
+        self, tokens: Sequence[str], positions: Sequence[int]
     ) -> str | None:
-        positions, wrapper_reason = _expanded_command_positions(
-            tokens, command_positions
-        )
-        if wrapper_reason is not None:
-            return f"{wrapper_reason} in shell command"
         for position in positions:
             if position >= len(tokens):
                 continue
@@ -575,51 +576,54 @@ class Sandbox:
                 )
         return None
 
-    def _resolve_cwd(
-        self, cwd: Any
+    def _resolve_working_directory(
+        self, cwd: str | os.PathLike[str] | None
     ) -> tuple[str | None, str | None]:
         if cwd is None:
             return str(self.config.project_root), None
-        try:
-            raw = os.fspath(cwd)
-        except TypeError:
-            return None, "cwd must be a string or path-like object"
-        if not isinstance(raw, str):
-            return None, "cwd must be a string or path-like object"
+        raw, reason = _coerce_path_text(cwd)
+        if raw is None:
+            return None, reason
         if not raw:
             return None, "cwd cannot be empty"
-        expanded = self._expand_home(raw)
-        if expanded is None:
-            return None, f"home-relative path {raw!r} is not allowed"
-        candidate = expanded
-        if not os.path.isabs(candidate):
-            candidate = os.path.join(str(self.config.project_root), candidate)
-        resolved = os.path.realpath(candidate)
-        if not self._is_inside(resolved):
-            return None, f"cwd {raw!r} escapes project root: {resolved}"
+        resolved, reason = self._resolve_jailed_path(
+            raw, str(self.config.project_root), label="cwd"
+        )
+        if resolved is None:
+            return None, reason
         if not os.path.isdir(resolved):
             return None, f"cwd {raw!r} is not an existing directory"
         return resolved, None
 
-    def _check_path_jail(
+    def _resolve_jailed_path(
+        self, value: str, base: str, *, label: str
+    ) -> tuple[str | None, str | None]:
+        expanded = self._expand_home_inside_root(value)
+        if expanded is None:
+            return None, f"home-relative path {value!r} is not allowed"
+        candidate = expanded
+        if not os.path.isabs(candidate):
+            candidate = os.path.join(base, candidate)
+        resolved = os.path.realpath(candidate)
+        if not self._is_within_root(resolved):
+            return None, f"{label} {value!r} escapes project root: {resolved}"
+        return resolved, None
+
+    def _path_jail_violation(
         self, path_args: Sequence[str], cwd: str
     ) -> str | None:
         for arg in path_args:
-            for value in self._path_values(arg):
-                if not self._looks_like_path(value, cwd):
+            for value in self._path_candidates(arg):
+                if not self._is_path_argument(value, cwd):
                     continue
-                expanded = self._expand_home(value)
-                if expanded is None:
-                    return f"home-relative path {value!r} is not allowed"
-                candidate = expanded
-                if not os.path.isabs(candidate):
-                    candidate = os.path.join(cwd, candidate)
-                resolved = os.path.realpath(candidate)
-                if not self._is_inside(resolved):
-                    return f"path {value!r} escapes project root: {resolved}"
+                _resolved, reason = self._resolve_jailed_path(
+                    value, cwd, label="path"
+                )
+                if reason is not None:
+                    return reason
         return None
 
-    def _path_values(self, arg: str) -> tuple[str, ...]:
+    def _path_candidates(self, arg: str) -> tuple[str, ...]:
         values = [arg]
         if "=" in arg:
             values.append(arg.split("=", 1)[1])
@@ -637,7 +641,7 @@ class Sandbox:
                     values.append(arg[index:])
         return tuple(values)
 
-    def _looks_like_path(self, value: str, cwd: str) -> bool:
+    def _is_path_argument(self, value: str, cwd: str) -> bool:
         if not value:
             return False
         if value.startswith("~"):
@@ -656,7 +660,7 @@ class Sandbox:
             return True
         return os.path.lexists(os.path.join(cwd, value))
 
-    def _expand_home(self, value: str) -> str | None:
+    def _expand_home_inside_root(self, value: str) -> str | None:
         root = str(self.config.project_root)
         if value == "~":
             return root
@@ -668,7 +672,7 @@ class Sandbox:
             return None
         return value
 
-    def _is_inside(self, path: str) -> bool:
+    def _is_within_root(self, path: str) -> bool:
         root = str(self.config.project_root)
         try:
             common = os.path.commonpath([root, path])
@@ -689,7 +693,7 @@ class Sandbox:
         env["PWD"] = cwd
         return env
 
-    def _spawn(
+    def _spawn_process(
         self, invocation: _Invocation, cwd: str, started: float
     ) -> SandboxResult:
         executable = invocation.tokens[0]
@@ -705,19 +709,19 @@ class Sandbox:
                 start_new_session=(os.name == "posix"),
             )
         except (FileNotFoundError, NotADirectoryError):
-            return self._spawn_failure(
+            return self._spawn_error(
                 127,
                 f"sandbox: executable not found: {executable}",
                 started,
             )
         except PermissionError:
-            return self._spawn_failure(
+            return self._spawn_error(
                 126,
                 f"sandbox: permission denied: {executable}",
                 started,
             )
         except OSError as exc:
-            return self._spawn_failure(
+            return self._spawn_error(
                 1,
                 f"sandbox: could not execute {executable}: {exc}",
                 started,
@@ -740,7 +744,7 @@ class Sandbox:
                 f"{self.config.timeout_seconds:g}s"
             )
 
-        return self._result_from_output(
+        return self._completed_result(
             exit_code,
             stdout_bytes or b"",
             stderr_bytes or b"",
@@ -782,7 +786,7 @@ class Sandbox:
                 pass
             return b"", b""
 
-    def _result_from_output(
+    def _completed_result(
         self,
         exit_code: int,
         stdout_bytes: bytes,
@@ -808,7 +812,7 @@ class Sandbox:
             duration_ms=self._elapsed_ms(started),
         )
 
-    def _spawn_failure(
+    def _spawn_error(
         self, exit_code: int, stderr: str, started: float
     ) -> SandboxResult:
         return SandboxResult(
@@ -822,7 +826,7 @@ class Sandbox:
             duration_ms=self._elapsed_ms(started),
         )
 
-    def _deny(self, reason: str, started: float) -> SandboxResult:
+    def _denied_result(self, reason: str, started: float) -> SandboxResult:
         return SandboxResult(
             exit_code=DENIED_EXIT_CODE,
             stdout="",

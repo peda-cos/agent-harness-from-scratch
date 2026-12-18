@@ -12,6 +12,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from .models import RunLimits, ToolCall
 from .tooling import (
@@ -28,7 +29,7 @@ TRUNCATION_MARKER = "\n...[truncated]...\n"
 _POST_KILL_DRAIN_SECONDS = 1.0
 
 
-def _fit_prefix(text: str, byte_budget: int) -> str:
+def _fit_utf8_bytes(text: str, byte_budget: int, *, from_end: bool) -> str:
     if byte_budget <= 0:
         return ""
     if len(text.encode("utf-8")) <= byte_budget:
@@ -36,26 +37,25 @@ def _fit_prefix(text: str, byte_budget: int) -> str:
     low, high = 0, len(text)
     while low < high:
         middle = (low + high + 1) // 2
-        if len(text[:middle].encode("utf-8")) <= byte_budget:
+        candidate = (
+            text[len(text) - middle :] if from_end else text[:middle]
+        )
+        if len(candidate.encode("utf-8")) <= byte_budget:
             low = middle
         else:
             high = middle - 1
+    if from_end:
+        return text[len(text) - low :] if low else ""
     return text[:low]
 
 
-def _fit_suffix(text: str, byte_budget: int) -> str:
-    if byte_budget <= 0:
-        return ""
-    if len(text.encode("utf-8")) <= byte_budget:
-        return text
-    low, high = 0, len(text)
-    while low < high:
-        middle = (low + high + 1) // 2
-        if len(text[len(text) - middle :].encode("utf-8")) <= byte_budget:
-            low = middle
-        else:
-            high = middle - 1
-    return text[len(text) - low :] if low else ""
+def _truncation_split(limit: int) -> tuple[int, int] | None:
+    marker_bytes = len(TRUNCATION_MARKER.encode("utf-8"))
+    if limit <= marker_bytes:
+        return None
+    body = limit - marker_bytes
+    head_budget = (body + 1) // 2
+    return head_budget, body - head_budget
 
 
 def _cap_text(text: str, limit: int) -> str:
@@ -63,16 +63,14 @@ def _cap_text(text: str, limit: int) -> str:
         return text
     if limit <= 0:
         return ""
-    marker_bytes = len(TRUNCATION_MARKER.encode("utf-8"))
-    if limit <= marker_bytes:
-        return _fit_prefix(text, limit)
-    body = limit - marker_bytes
-    head_budget = (body + 1) // 2
-    tail_budget = body - head_budget
+    split = _truncation_split(limit)
+    if split is None:
+        return _fit_utf8_bytes(text, limit, from_end=False)
+    head_budget, tail_budget = split
     return (
-        _fit_prefix(text, head_budget)
+        _fit_utf8_bytes(text, head_budget, from_end=False)
         + TRUNCATION_MARKER
-        + _fit_suffix(text, tail_budget)
+        + _fit_utf8_bytes(text, tail_budget, from_end=True)
     )
 
 
@@ -98,6 +96,17 @@ class _BoundedCapture:
         if self._total <= self._limit:
             return bytes(self._head)
         return bytes(self._head) + bytes(self._tail)
+
+
+def _drain_stream(stream: BinaryIO, capture: _BoundedCapture) -> None:
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                return
+            capture.feed(chunk)
+    except (OSError, ValueError):
+        return
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,7 +176,7 @@ class Sandbox:
         try:
             arguments = validate_arguments(call)
         except ValueError as exc:
-            return self._denied(str(exc), started)
+            return self._denied_result(str(exc), started)
 
         if call.name == "read_file":
             return self._read(arguments["path"], started)
@@ -175,32 +184,32 @@ class Sandbox:
             return self._write(arguments["path"], arguments["content"], started)
         if call.name == "run_tests":
             return self._run_tests(started)
-        return self._denied(f"unknown tool: {call.name!r}", started)
+        return self._denied_result(f"unknown tool: {call.name!r}", started)
 
     def _read(self, relative: str, started: float) -> SandboxResult:
         try:
             path = validate_read_path(self.root, relative)
         except PathViolation as exc:
-            return self._denied(str(exc), started)
+            return self._denied_result(str(exc), started)
         limit = self.limits.max_output_bytes
         try:
             if path.is_dir():
                 listing = tree_listing(self.root)
-                return self._ok(_cap_text(listing, limit), started)
+                return self._success_result(_cap_text(listing, limit), started)
             size = path.stat().st_size
             if size <= limit:
                 text = path.read_text(encoding="utf-8")
-                return self._ok(_cap_text(text, limit), started)
-            marker_bytes = len(TRUNCATION_MARKER.encode("utf-8"))
-            if limit <= marker_bytes:
+                return self._success_result(_cap_text(text, limit), started)
+            split = _truncation_split(limit)
+            if split is None:
                 with path.open("rb") as handle:
                     head_text = handle.read(limit).decode(
                         "utf-8", errors="replace"
                     )
-                return self._ok(_cap_text(head_text, limit), started)
-            body = limit - marker_bytes
-            head_budget = (body + 1) // 2
-            tail_budget = body - head_budget
+                return self._success_result(
+                    _cap_text(head_text, limit), started
+                )
+            head_budget, tail_budget = split
             with path.open("rb") as handle:
                 head_bytes = handle.read(head_budget)
                 handle.seek(max(size - tail_budget, 0))
@@ -210,15 +219,15 @@ class Sandbox:
                 + TRUNCATION_MARKER
                 + tail_bytes.decode("utf-8", errors="replace")
             )
-            return self._ok(_cap_text(combined, limit), started)
+            return self._success_result(_cap_text(combined, limit), started)
         except (OSError, UnicodeError) as exc:
-            return self._error(f"read_file failed: {exc}", started)
+            return self._failed_result(f"read_file failed: {exc}", started)
 
     def _write(self, relative: str, content: str, started: float) -> SandboxResult:
         try:
             path = validate_write_path(self.root, relative)
         except PathViolation as exc:
-            return self._denied(str(exc), started)
+            return self._denied_result(str(exc), started)
         try:
             data = content.encode("utf-8")
             descriptor, temporary = tempfile.mkstemp(
@@ -235,11 +244,14 @@ class Sandbox:
                 temporary_path.unlink(missing_ok=True)
                 raise
         except (OSError, UnicodeError) as exc:
-            return self._error(f"write_file failed: {exc}", started)
-        return self._ok(f"wrote {len(data)} bytes to {relative}", started)
+            return self._failed_result(f"write_file failed: {exc}", started)
+        return self._success_result(
+            f"wrote {len(data)} bytes to {relative}", started
+        )
 
-    def _run_tests(self, started: float) -> SandboxResult:
-        command = [
+    @staticmethod
+    def _test_command() -> list[str]:
+        return [
             sys.executable,
             "-m",
             "unittest",
@@ -248,7 +260,9 @@ class Sandbox:
             "tests",
             "-v",
         ]
-        environment = {
+
+    def _test_environment(self) -> dict[str, str]:
+        return {
             "PATH": os.environ.get("PATH", os.defpath),
             "HOME": str(self.root),
             "TMPDIR": str(self.root),
@@ -259,49 +273,51 @@ class Sandbox:
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
         }
-        try:
-            process = subprocess.Popen(
-                command,
-                cwd=str(self.root),
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                shell=False,
-                start_new_session=(os.name == "posix"),
-            )
-        except OSError as exc:
-            return self._error(f"could not start tests: {exc}", started, code=127)
 
-        stdout_capture = _BoundedCapture(self.limits.max_output_bytes)
-        stderr_capture = _BoundedCapture(self.limits.max_output_bytes)
+    def _start_test_process(
+        self, command: list[str], environment: dict[str, str]
+    ) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            command,
+            cwd=str(self.root),
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            start_new_session=(os.name == "posix"),
+        )
 
-        def _pump(stream: object, capture: _BoundedCapture) -> None:
-            reader = stream
-            try:
-                while True:
-                    chunk = reader.read(4096)  # type: ignore[attr-defined]
-                    if not chunk:
-                        return
-                    capture.feed(chunk)
-            except (OSError, ValueError):
-                return
-
+    def _start_capture_threads(
+        self,
+        process: subprocess.Popen[bytes],
+        stdout_capture: _BoundedCapture,
+        stderr_capture: _BoundedCapture,
+    ) -> list[threading.Thread]:
+        stdout = process.stdout
+        stderr = process.stderr
+        assert stdout is not None and stderr is not None
         threads = [
             threading.Thread(
-                target=_pump,
-                args=(process.stdout, stdout_capture),
+                target=_drain_stream,
+                args=(stdout, stdout_capture),
                 daemon=True,
             ),
             threading.Thread(
-                target=_pump,
-                args=(process.stderr, stderr_capture),
+                target=_drain_stream,
+                args=(stderr, stderr_capture),
                 daemon=True,
             ),
         ]
         for thread in threads:
             thread.start()
+        return threads
 
+    def _wait_for_tests(
+        self,
+        process: subprocess.Popen[bytes],
+        threads: list[threading.Thread],
+    ) -> bool:
         timed_out = False
         try:
             process.wait(timeout=self.limits.test_timeout_seconds)
@@ -321,10 +337,26 @@ class Sandbox:
                             stream.close()
                         except (OSError, ValueError):
                             pass
-        stdout_bytes = stdout_capture.value()
-        stderr_bytes = stderr_capture.value()
-        stdout = stdout_bytes.decode("utf-8", errors="replace")
-        stderr = stderr_bytes.decode("utf-8", errors="replace")
+        return timed_out
+
+    def _run_tests(self, started: float) -> SandboxResult:
+        try:
+            process = self._start_test_process(
+                self._test_command(), self._test_environment()
+            )
+        except OSError as exc:
+            return self._failed_result(
+                f"could not start tests: {exc}", started, code=127
+            )
+
+        stdout_capture = _BoundedCapture(self.limits.max_output_bytes)
+        stderr_capture = _BoundedCapture(self.limits.max_output_bytes)
+        threads = self._start_capture_threads(
+            process, stdout_capture, stderr_capture
+        )
+        timed_out = self._wait_for_tests(process, threads)
+        stdout = stdout_capture.value().decode("utf-8", errors="replace")
+        stderr = stderr_capture.value().decode("utf-8", errors="replace")
         if timed_out:
             output = (
                 f"timed out after {self.limits.test_timeout_seconds:g}s\n"
@@ -342,11 +374,7 @@ class Sandbox:
                 duration_ms=self._elapsed_ms(started),
             )
 
-        exit_code = (
-            TIMEOUT_EXIT_CODE
-            if timed_out
-            else (process.returncode if process.returncode is not None else 1)
-        )
+        exit_code = process.returncode if process.returncode is not None else 1
         output = (
             f"exit_code={exit_code}\n"
             f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
@@ -373,7 +401,7 @@ class Sandbox:
             pass
 
 
-    def _ok(self, output: str, started: float) -> SandboxResult:
+    def _success_result(self, output: str, started: float) -> SandboxResult:
         return SandboxResult(
             exit_code=0,
             output=output,
@@ -383,7 +411,7 @@ class Sandbox:
             duration_ms=self._elapsed_ms(started),
         )
 
-    def _denied(self, reason: str, started: float) -> SandboxResult:
+    def _denied_result(self, reason: str, started: float) -> SandboxResult:
         return SandboxResult(
             exit_code=DENIED_EXIT_CODE,
             output="",
@@ -393,7 +421,7 @@ class Sandbox:
             duration_ms=self._elapsed_ms(started),
         )
 
-    def _error(
+    def _failed_result(
         self, reason: str, started: float, *, code: int = 1
     ) -> SandboxResult:
         return SandboxResult(

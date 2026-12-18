@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any
 
 from .contract import HookSignal, HookTopic, State
 
-Hook = Callable[["HookContext"], HookSignal | None]
-_AnyHook = Callable[["HookContext"], object]
+HookCallback = Callable[["HookContext"], object]
 _SKIP_STEP_TOPICS = frozenset({HookTopic.BEFORE_STEP, HookTopic.AFTER_STEP})
 
 
@@ -53,7 +52,7 @@ class HookOutcome:
 @dataclass(frozen=True, slots=True)
 class _Subscriber:
     name: str
-    callback: _AnyHook
+    callback: HookCallback
 
 
 class HookRegistry:
@@ -69,16 +68,17 @@ class HookRegistry:
     def failures(self) -> tuple[HookFailure, ...]:
         return tuple(self._failures)
 
-    def subscribe(self, topic: HookTopic, name: str, callback: object) -> None:
+    def subscribe(
+        self, topic: HookTopic, name: str, callback: HookCallback
+    ) -> None:
         if not name or not name.strip():
             raise ValueError("hook name must not be empty")
         if not callable(callback):
             raise ValueError("hook callback must be callable")
-        handler = cast(_AnyHook, callback)
         subscribers = self._subscribers[topic]
         if any(subscriber.name == name for subscriber in subscribers):
             raise ValueError(f"hook {name!r} already registered for {topic.value}")
-        subscribers.append(_Subscriber(name=name, callback=handler))
+        subscribers.append(_Subscriber(name=name, callback=callback))
 
     def subscribers(self, topic: HookTopic) -> tuple[str, ...]:
         return tuple(subscriber.name for subscriber in self._subscribers[topic])
@@ -102,54 +102,49 @@ class HookRegistry:
             try:
                 signal = subscriber.callback(context)
             except Exception as exc:  # operator hooks may raise; the loop decides
-                failure = HookFailure(
-                    topic=topic,
-                    hook=subscriber.name,
-                    message=f"{type(exc).__name__}: {exc}",
-                )
-                self._failures.append(failure)
-                return HookOutcome(
-                    payload=context.payload,
-                    skip_next_step=context.skip_next_step,
-                    pause_requested=context.pause_requested,
-                    failure=failure,
+                return self._failure_outcome(
+                    context,
+                    subscriber.name,
+                    f"{type(exc).__name__}: {exc}",
                 )
             if signal is HookSignal.SKIP_STEP:
                 if topic not in _SKIP_STEP_TOPICS:
-                    failure = HookFailure(
-                        topic=topic,
-                        hook=subscriber.name,
-                        message=(
+                    return self._failure_outcome(
+                        context,
+                        subscriber.name,
+                        (
                             "TypeError: HookSignal.SKIP_STEP is not supported "
                             f"for topic {topic.value}"
                         ),
-                    )
-                    self._failures.append(failure)
-                    return HookOutcome(
-                        payload=context.payload,
-                        skip_next_step=context.skip_next_step,
-                        pause_requested=context.pause_requested,
-                        failure=failure,
                     )
                 context.request_skip()
             elif signal is HookSignal.PAUSE:
                 context.request_pause()
             elif signal is not None:
-                failure = HookFailure(
-                    topic=topic,
-                    hook=subscriber.name,
-                    message=f"TypeError: unsupported hook return {signal!r}",
-                )
-                self._failures.append(failure)
-                return HookOutcome(
-                    payload=context.payload,
-                    skip_next_step=context.skip_next_step,
-                    pause_requested=context.pause_requested,
-                    failure=failure,
+                return self._failure_outcome(
+                    context,
+                    subscriber.name,
+                    f"TypeError: unsupported hook return {signal!r}",
                 )
         return HookOutcome(
             payload=context.payload,
             skip_next_step=context.skip_next_step,
             pause_requested=context.pause_requested,
             failure=None,
+        )
+
+    def _failure_outcome(
+        self, context: HookContext, hook_name: str, message: str
+    ) -> HookOutcome:
+        failure = HookFailure(
+            topic=context.topic,
+            hook=hook_name,
+            message=message,
+        )
+        self._failures.append(failure)
+        return HookOutcome(
+            payload=context.payload,
+            skip_next_step=context.skip_next_step,
+            pause_requested=context.pause_requested,
+            failure=failure,
         )

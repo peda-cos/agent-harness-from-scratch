@@ -13,6 +13,23 @@ RATE_LIMITED = "rate_limited"
 APPROVAL_REQUIRED = "approval_required"
 
 
+def _validate_and_publish_steps(goal: str, start_id: int) -> list[Step]:
+    return [
+        Step(
+            start_id,
+            "release.validate",
+            {"repo": goal},
+            "release notes pass validation",
+        ),
+        Step(
+            start_id + 1,
+            "release.publish",
+            {"repo": goal, "channel": "stable"},
+            "the stable release is published",
+        ),
+    ]
+
+
 def deterministic_planner(
     goal: str,
     history: list[Step],
@@ -34,18 +51,7 @@ def deterministic_planner(
                 {"repo": goal},
                 "draft release notes exist",
             ),
-            Step(
-                3,
-                "release.validate",
-                {"repo": goal},
-                "release notes pass validation",
-            ),
-            Step(
-                4,
-                "release.publish",
-                {"repo": goal, "channel": "stable"},
-                "the stable release is published",
-            ),
+            *_validate_and_publish_steps(goal, 3),
         ]
 
     if last_error.startswith(RATE_LIMITED):
@@ -56,18 +62,7 @@ def deterministic_planner(
                 {"repo": goal},
                 "cached notes are available",
             ),
-            Step(
-                2,
-                "release.validate",
-                {"repo": goal},
-                "release notes pass validation",
-            ),
-            Step(
-                3,
-                "release.publish",
-                {"repo": goal, "channel": "stable"},
-                "the stable release is published",
-            ),
+            *_validate_and_publish_steps(goal, 2),
         ]
 
     if last_error.startswith(APPROVAL_REQUIRED):

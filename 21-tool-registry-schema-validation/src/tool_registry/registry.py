@@ -6,10 +6,11 @@ import copy
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Final, cast
+from typing import Any, Final
 
 from .schema import ValidationError, check_schema, validate_instance
 
+Handler = Callable[..., object]
 DEFAULT_TIMEOUT_MS: Final = 30_000
 _NAME_PATTERN: Final = re.compile(r"[a-z0-9_]+(?:\.[a-z0-9_]+)*\Z")
 _NAME_MESSAGE = (
@@ -24,7 +25,7 @@ class ToolRecord:
     name: str
     description: str
     schema: dict[str, Any]
-    handler: Callable[..., Any]
+    handler: Handler
     idempotent: bool = False
     timeout_ms: int = DEFAULT_TIMEOUT_MS
 
@@ -73,16 +74,16 @@ def _check_description(description: object) -> str:
     return description
 
 
-def _check_handler(handler: object) -> Callable[..., Any]:
+def _check_handler(handler: object) -> Handler:
     if not callable(handler):
         raise TypeError("handler must be callable")
-    return cast(Callable[..., Any], handler)
+    return handler
 
 
-def _check_idempotent(idempotent: object) -> bool:
-    if not isinstance(idempotent, bool):
-        raise TypeError("idempotent must be a bool")
-    return idempotent
+def _check_bool(name: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool")
+    return value
 
 
 def _check_timeout(timeout_ms: object) -> int:
@@ -91,12 +92,6 @@ def _check_timeout(timeout_ms: object) -> int:
     if timeout_ms <= 0:
         raise ValueError("timeout_ms must be positive")
     return timeout_ms
-
-
-def _check_override(override: object) -> bool:
-    if not isinstance(override, bool):
-        raise TypeError("override must be a bool")
-    return override
 
 
 class ToolRegistry:
@@ -109,7 +104,7 @@ class ToolRegistry:
         self,
         name: str,
         schema: Mapping[str, Any],
-        handler: Callable[..., Any],
+        handler: Handler,
         *,
         description: str = "",
         idempotent: bool = False,
@@ -124,9 +119,9 @@ class ToolRegistry:
 
         valid_description = _check_description(description)
         valid_handler = _check_handler(handler)
-        valid_idempotent = _check_idempotent(idempotent)
+        valid_idempotent = _check_bool("idempotent", idempotent)
         valid_timeout = _check_timeout(timeout_ms)
-        _check_override(override)
+        _check_bool("override", override)
 
         record = ToolRecord(
             name=valid_name,

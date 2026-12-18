@@ -157,13 +157,17 @@ def _matches_type(value: object, expected: str) -> bool:
     return False
 
 
-def _type_label(expected: object) -> str:
+def _schema_types(expected: object) -> tuple[str, ...]:
     if isinstance(expected, str):
-        return expected
+        return (expected,)
     if isinstance(expected, list):
-        names = [item for item in expected if isinstance(item, str)]
-        return " or ".join(names)
-    return str(expected)
+        return tuple(item for item in expected if isinstance(item, str))
+    return ()
+
+
+def _type_label(expected: object) -> str:
+    types = _schema_types(expected)
+    return " or ".join(types) if types else str(expected)
 
 
 def _json_equal(left: object, right: object) -> bool:
@@ -291,12 +295,7 @@ def _walk(
 
     if "type" in schema:
         expected = schema["type"]
-        if isinstance(expected, str):
-            types: tuple[str, ...] = (expected,)
-        elif isinstance(expected, list):
-            types = tuple(item for item in expected if isinstance(item, str))
-        else:
-            types = ()
+        types = _schema_types(expected)
         if types and not any(_matches_type(instance, item) for item in types):
             errors.append(
                 ValidationError(

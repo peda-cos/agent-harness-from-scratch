@@ -72,7 +72,7 @@ class GenAISpan:
         }
 
 
-def _random_hex(length: int) -> str:
+def _random_nonzero_hex(length: int) -> str:
     while True:
         candidate = uuid.uuid4().hex[:length]
         if int(candidate, 16) != 0:
@@ -80,11 +80,11 @@ def _random_hex(length: int) -> str:
 
 
 def new_trace_id() -> str:
-    return _random_hex(32)
+    return _random_nonzero_hex(32)
 
 
 def new_span_id() -> str:
-    return _random_hex(16)
+    return _random_nonzero_hex(16)
 
 
 def _validate_identifier(value: object, length: int, label: str) -> str:
@@ -163,23 +163,23 @@ class SpanContext:
         self._span_token: Token[GenAISpan | None] | None = None
         self._builder_token: Token[SpanBuilder | None] | None = None
 
-    def __enter__(self) -> GenAISpan:
+    def _resolve_parent(self) -> tuple[str, str | None]:
         current = self.builder.current_span()
         if isinstance(self.parent, GenAISpan):
-            parent_span_id = self.parent.span_id
-            trace_id = self.parent.trace_id
-        elif isinstance(self.parent, str):
-            parent_span_id = _validate_identifier(
-                self.parent, 16, "parent span_id"
+            return self.parent.trace_id, self.parent.span_id
+        if isinstance(self.parent, str):
+            return (
+                current.trace_id
+                if current is not None
+                else self.builder.trace_id,
+                _validate_identifier(self.parent, 16, "parent span_id"),
             )
-            trace_id = current.trace_id if current is not None else self.builder.trace_id
-        elif current is not None:
-            parent_span_id = current.span_id
-            trace_id = current.trace_id
-        else:
-            parent_span_id = None
-            trace_id = self.builder.trace_id
+        if current is not None:
+            return current.trace_id, current.span_id
+        return self.builder.trace_id, None
 
+    def __enter__(self) -> GenAISpan:
+        trace_id, parent_span_id = self._resolve_parent()
         self.span = GenAISpan(
             trace_id=trace_id,
             span_id=new_span_id(),
@@ -205,19 +205,7 @@ class SpanContext:
         try:
             span.end_unix_nano = max(span.start_unix_nano, time.time_ns())
             if exc is not None:
-                span.status = "ERROR"
-                span.status_message = str(exc) or type(exc).__name__
-                span.attributes[ERROR_TYPE] = type(exc).__name__
-                span.add_event(
-                    "exception",
-                    {
-                        "exception.type": type(exc).__name__,
-                        "exception.message": str(exc),
-                        "exception.stacktrace": "".join(
-                            traceback.format_exception(type(exc), exc, exc.__traceback__)
-                        ),
-                    },
-                )
+                self._mark_span_error(span, exc)
             else:
                 span.status = "OK"
         finally:
@@ -227,3 +215,20 @@ class SpanContext:
                 _ACTIVE_BUILDER.reset(self._builder_token)
             self.builder.exporter.export(span)
         return False
+
+    @staticmethod
+    def _mark_span_error(span: GenAISpan, exc: BaseException) -> None:
+        raw_message = str(exc)
+        span.status = "ERROR"
+        span.status_message = raw_message or type(exc).__name__
+        span.attributes[ERROR_TYPE] = type(exc).__name__
+        span.add_event(
+            "exception",
+            {
+                "exception.type": type(exc).__name__,
+                "exception.message": raw_message,
+                "exception.stacktrace": "".join(
+                    traceback.format_exception(type(exc), exc, exc.__traceback__)
+                ),
+            },
+        )

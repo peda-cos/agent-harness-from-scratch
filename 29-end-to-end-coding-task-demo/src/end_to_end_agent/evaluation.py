@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter as ToolCallCounter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .metrics import prometheus_exposition
+from .metrics import (
+    TOOL_LATENCY_METRIC,
+    TOOLS_CALLED_METRIC,
+    prometheus_exposition,
+)
+from .span import TOOL_SPAN_PREFIX, GenAISpan
 
 if TYPE_CHECKING:
     from .harness import AgentRunReport
@@ -43,11 +49,46 @@ class EvalReport:
         }
 
 
-def _read_text(path: Path) -> str | None:
+def _try_read_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return None
+
+
+def _trace_coverage_ok(
+    report: AgentRunReport, tool_spans: Sequence[GenAISpan]
+) -> bool:
+    span_ids = {span.span_id for span in tool_spans}
+    return (
+        len(tool_spans) == report.step_count
+        and all(step.span_id in span_ids for step in report.steps)
+        and all(span.trace_id == report.trace_id for span in tool_spans)
+    )
+
+
+def _metrics_exposition_ok(report: AgentRunReport) -> bool:
+    exposition = prometheus_exposition(report.metrics)
+    counts = ToolCallCounter(
+        step.tool
+        for step in report.steps
+        if step.status != "gate_denied"
+    )
+    required_metric_lines = [f"# TYPE {TOOL_LATENCY_METRIC} histogram"]
+    for tool, count in sorted(counts.items()):
+        required_metric_lines.extend(
+            (
+                f'{TOOLS_CALLED_METRIC}{{tool="{tool}"}} {count}',
+                f'{TOOL_LATENCY_METRIC}_count{{tool="{tool}"}} {count}',
+                (
+                    f'{TOOL_LATENCY_METRIC}_bucket{{tool="{tool}",'
+                    f'le="+Inf"}} {count}'
+                ),
+            )
+        )
+    return bool(counts) and all(
+        line in exposition for line in required_metric_lines
+    )
 
 
 class EvalHarness:
@@ -71,8 +112,8 @@ class EvalHarness:
         scratch = Path(repo_root)
         expected_source = self.expected_path.read_text(encoding="utf-8")
         bundled_tests = self.tests_path.read_text(encoding="utf-8")
-        actual_source = _read_text(scratch / "src" / "fizz.py")
-        actual_tests = _read_text(scratch / "tests" / "test_fizz.py")
+        actual_source = _try_read_text(scratch / "src" / "fizz.py")
+        actual_tests = _try_read_text(scratch / "tests" / "test_fizz.py")
 
         test_steps = [step for step in report.steps if step.tool == "run_tests"]
         tests_pass = bool(test_steps) and test_steps[-1].exit_code == 0
@@ -87,33 +128,10 @@ class EvalHarness:
         tool_spans = [
             span
             for span in report.spans
-            if span.name.startswith("execute_tool ")
+            if span.name.startswith(TOOL_SPAN_PREFIX)
         ]
-        span_ids = {span.span_id for span in tool_spans}
-        trace_ok = (
-            len(tool_spans) == report.step_count
-            and all(step.span_id in span_ids for step in report.steps)
-            and all(span.trace_id == report.trace_id for span in tool_spans)
-        )
-
-        exposition = prometheus_exposition(report.metrics)
-        counts = Counter(
-            step.tool
-            for step in report.steps
-            if step.status != "gate_denied"
-        )
-        required_metric_lines = ["# TYPE tool_latency_ms histogram"]
-        for tool, count in sorted(counts.items()):
-            required_metric_lines.extend(
-                (
-                    f'tools_called_total{{tool="{tool}"}} {count}',
-                    f'tool_latency_ms_count{{tool="{tool}"}} {count}',
-                    f'tool_latency_ms_bucket{{tool="{tool}",le="+Inf"}} {count}',
-                )
-            )
-        metrics_ok = bool(counts) and all(
-            line in exposition for line in required_metric_lines
-        )
+        trace_ok = _trace_coverage_ok(report, tool_spans)
+        metrics_ok = _metrics_exposition_ok(report)
 
         checks = (
             EvalCheck(

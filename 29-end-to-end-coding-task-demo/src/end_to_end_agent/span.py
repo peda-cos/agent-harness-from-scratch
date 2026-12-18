@@ -20,8 +20,13 @@ GEN_AI_TOOL_CALL_ID = "gen_ai.tool.call.id"
 ERROR_TYPE = "error.type"
 
 AGENT_NAME = "coding-agent"
+TOOL_SPAN_PREFIX = "execute_tool "
 
 SpanStatus = Literal["UNSET", "OK", "ERROR"]
+
+
+def tool_span_name(tool_name: str) -> str:
+    return f"{TOOL_SPAN_PREFIX}{tool_name}"
 
 
 @dataclass
@@ -112,21 +117,7 @@ class SpanBuilder:
         try:
             yield span
         except BaseException as exc:
-            span.status = "ERROR"
-            span.status_message = str(exc) or type(exc).__name__
-            span.attributes[ERROR_TYPE] = type(exc).__name__
-            span.add_event(
-                "exception",
-                {
-                    "exception.type": type(exc).__name__,
-                    "exception.message": str(exc),
-                    "exception.stacktrace": "".join(
-                        traceback.format_exception(
-                            type(exc), exc, exc.__traceback__
-                        )
-                    ),
-                },
-            )
+            self._mark_span_error(span, exc)
             raise
         else:
             if span.status == "UNSET":
@@ -136,9 +127,28 @@ class SpanBuilder:
             if self._stack and self._stack[-1] is span:
                 self._stack.pop()
             self.spans.append(span)
-            self._export(span)
+            self._append_span_jsonl(span)
 
-    def _export(self, span: GenAISpan) -> None:
+    @staticmethod
+    def _mark_span_error(span: GenAISpan, exc: BaseException) -> None:
+        raw_message = str(exc)
+        span.status = "ERROR"
+        span.status_message = raw_message or type(exc).__name__
+        span.attributes[ERROR_TYPE] = type(exc).__name__
+        span.add_event(
+            "exception",
+            {
+                "exception.type": type(exc).__name__,
+                "exception.message": raw_message,
+                "exception.stacktrace": "".join(
+                    traceback.format_exception(
+                        type(exc), exc, exc.__traceback__
+                    )
+                ),
+            },
+        )
+
+    def _append_span_jsonl(self, span: GenAISpan) -> None:
         if self.export_path is None:
             return
         self.export_path.parent.mkdir(parents=True, exist_ok=True)
@@ -160,9 +170,11 @@ __all__ = [
     "GEN_AI_TOOL_CALL_ID",
     "GEN_AI_TOOL_NAME",
     "GEN_AI_TOOL_TYPE",
+    "TOOL_SPAN_PREFIX",
     "GenAISpan",
     "SpanBuilder",
     "SpanStatus",
     "new_span_id",
     "new_trace_id",
+    "tool_span_name",
 ]

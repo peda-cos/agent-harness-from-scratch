@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from .ledger import ObservationLedger
 from .models import GateDecision, ToolCall
@@ -23,6 +23,16 @@ class VerificationGate(Protocol):
     """One deterministic policy check over a call and the session ledger."""
 
     name: str
+
+    def evaluate(self, call: ToolCall, ctx: GateContext) -> GateDecision: ...
+
+
+@runtime_checkable
+class ObservationBudgetGate(Protocol):
+    """A gate that owns the global observation-token ceiling."""
+
+    name: str
+    limit: int
 
     def evaluate(self, call: ToolCall, ctx: GateContext) -> GateDecision: ...
 
@@ -108,7 +118,7 @@ class RecencyGate:
     name: str = "recency"
 
     def __init__(self, window: int) -> None:
-        _require_int("window", window, minimum=1)
+        _require_int_at_least("window", window, minimum=1)
         self.window = window
 
     def evaluate(self, call: ToolCall, ctx: GateContext) -> GateDecision:
@@ -134,7 +144,7 @@ class BudgetGate:
     name: str = "budget"
 
     def __init__(self, limit: int) -> None:
-        _require_int("limit", limit, minimum=0)
+        _require_int_at_least("limit", limit, minimum=0)
         self.limit = limit
 
     def evaluate(self, call: ToolCall, ctx: GateContext) -> GateDecision:
@@ -160,7 +170,7 @@ class PerToolBudgetGate:
         for tool, limit in limits.items():
             if not isinstance(tool, str) or not tool:
                 raise ValueError("limit keys must be non-empty tool names")
-            _require_int(f"limit for '{tool}'", limit, minimum=0)
+            _require_int_at_least(f"limit for '{tool}'", limit, minimum=0)
             copied[tool] = limit
         if not copied:
             raise ValueError("per-tool budget gate requires at least one limit")
@@ -182,7 +192,7 @@ class PerToolBudgetGate:
         return GateDecision.permit(self.name)
 
 
-def _require_int(name: str, value: int, *, minimum: int) -> None:
+def _require_int_at_least(name: str, value: int, *, minimum: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer")
     if value < minimum:
@@ -192,6 +202,7 @@ def _require_int(name: str, value: int, *, minimum: int) -> None:
 __all__ = [
     "BudgetGate",
     "GateContext",
+    "ObservationBudgetGate",
     "PerToolBudgetGate",
     "RecencyGate",
     "RegexGate",

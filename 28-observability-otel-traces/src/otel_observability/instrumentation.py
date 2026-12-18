@@ -10,11 +10,25 @@ from .span import (
     GEN_AI_OPERATION_NAME,
     GEN_AI_TOOL_CALL_ID,
     GEN_AI_TOOL_NAME,
+    SpanBuilder,
     active_builder,
 )
 
 P = ParamSpec("P")
 R = TypeVar("R")
+
+
+def _record_tool_metrics(
+    builder: SpanBuilder, tool_name: str, duration_ms: float
+) -> None:
+    builder.metrics.counter(
+        "tools_called_total",
+        "Total tool invocations by tool.",
+    ).inc({"tool": tool_name})
+    builder.metrics.histogram(
+        "tool_latency_ms",
+        "Tool call latency in milliseconds.",
+    ).observe(duration_ms, {"tool": tool_name})
 
 
 def wrap_tool_call(tool_name: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
@@ -39,14 +53,7 @@ def wrap_tool_call(tool_name: str) -> Callable[[Callable[P, R]], Callable[P, R]]
                     return func(*args, **kwargs)
             finally:
                 duration_ms = (time.perf_counter_ns() - started) / 1_000_000
-                builder.metrics.counter(
-                    "tools_called_total",
-                    "Total tool invocations by tool.",
-                ).inc({"tool": tool_name})
-                builder.metrics.histogram(
-                    "tool_latency_ms",
-                    "Tool call latency in milliseconds.",
-                ).observe(duration_ms, {"tool": tool_name})
+                _record_tool_metrics(builder, tool_name, duration_ms)
 
         return wrapper
 

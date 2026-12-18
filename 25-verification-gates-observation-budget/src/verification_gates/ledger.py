@@ -52,28 +52,32 @@ class ObservationLedger:
         return tuple(self._rows)
 
     def visible(self, current_turn: int, window: int) -> tuple[Observation, ...]:
-        oldest = self._window_start(current_turn, window)
-        return tuple(row for row in self._rows if row.turn >= oldest)
+        return self._window_rows(current_turn, window, visible=True)
 
     def masked(self, current_turn: int, window: int) -> tuple[Observation, ...]:
-        oldest = self._window_start(current_turn, window)
-        return tuple(row for row in self._rows if row.turn < oldest)
+        return self._window_rows(current_turn, window, visible=False)
 
     def __len__(self) -> int:
         return len(self._rows)
 
+    def _window_rows(
+        self, current_turn: int, window: int, *, visible: bool
+    ) -> tuple[Observation, ...]:
+        oldest = self._window_start(current_turn, window)
+        if visible:
+            return tuple(row for row in self._rows if row.turn >= oldest)
+        return tuple(row for row in self._rows if row.turn < oldest)
+
     def _window_start(self, current_turn: int, window: int) -> int:
-        _validate_positive_int("current_turn", current_turn)
-        _validate_positive_int("window", window)
+        _require_positive_int("current_turn", current_turn)
+        _require_positive_int("window", window)
         if self._rows and current_turn < self._rows[-1].turn:
             raise ValueError("current_turn cannot precede the latest observation")
         return current_turn - window + 1
 
 
-def _validate_positive_int(name: str, value: int) -> None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an integer")
-    if value < 1:
+def _require_positive_int(name: str, value: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be a positive integer")
 
 

@@ -23,7 +23,7 @@ FrozenLabels = tuple[tuple[str, str], ...]
 _NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
-def _validate_metric_name(name: str) -> None:
+def _require_valid_metric_name(name: str) -> None:
     if not _NAME_RE.fullmatch(name):
         raise ValueError(f"invalid metric name: {name!r}")
 
@@ -57,7 +57,7 @@ def _freeze_labels(labels: Mapping[str, str] | None) -> FrozenLabels:
 
 class Counter:
     def __init__(self, name: str, help_text: str = "") -> None:
-        _validate_metric_name(name)
+        _require_valid_metric_name(name)
         self.name = name
         self.help_text = help_text
         self._values: dict[FrozenLabels, int] = {}
@@ -86,7 +86,7 @@ class Histogram:
         help_text: str = "",
         buckets: tuple[float, ...] = DEFAULT_LATENCY_BUCKETS,
     ) -> None:
-        _validate_metric_name(name)
+        _require_valid_metric_name(name)
         bounds = tuple(float(bound) for bound in buckets)
         if not bounds:
             raise ValueError("histogram requires at least one bucket")
@@ -212,7 +212,7 @@ def _format_bound(bound: float) -> str:
     return format(bound, ".17g")
 
 
-def _render_sample(
+def _format_prometheus_sample(
     name: str,
     labels: FrozenLabels,
     value: str,
@@ -229,51 +229,81 @@ def _render_sample(
     return f"{name}{{{rendered}}} {value}"
 
 
+def _metric_header(
+    name: str, help_text: str, metric_type: str
+) -> list[str]:
+    lines: list[str] = []
+    if help_text:
+        lines.append(f"# HELP {name} {_escape_help(help_text)}")
+    lines.append(f"# TYPE {name} {metric_type}")
+    return lines
+
+
+def _render_counter_family(name: str, counter: Counter) -> str | None:
+    label_sets = counter.label_sets()
+    if not label_sets:
+        return None
+    lines = _metric_header(name, counter.help_text, "counter")
+    for labels in label_sets:
+        lines.append(
+            _format_prometheus_sample(
+                name, labels, str(counter.value(dict(labels)))
+            )
+        )
+    return "\n".join(lines)
+
+
+def _render_histogram_family(
+    name: str, histogram: Histogram
+) -> str | None:
+    label_sets = histogram.label_sets()
+    if not label_sets:
+        return None
+    lines = _metric_header(name, histogram.help_text, "histogram")
+    for labels in label_sets:
+        values = dict(labels)
+        counts = histogram.bucket_counts(values)
+        for bound, count in zip(histogram.buckets, counts[:-1]):
+            lines.append(
+                _format_prometheus_sample(
+                    f"{name}_bucket",
+                    labels,
+                    str(count),
+                    ("le", _format_bound(bound)),
+                )
+            )
+        lines.append(
+            _format_prometheus_sample(
+                f"{name}_bucket", labels, str(counts[-1]), ("le", "+Inf")
+            )
+        )
+        lines.append(
+            _format_prometheus_sample(
+                f"{name}_sum",
+                labels,
+                format(histogram.total(values), ".17g"),
+            )
+        )
+        lines.append(
+            _format_prometheus_sample(
+                f"{name}_count", labels, str(histogram.count(values))
+            )
+        )
+    return "\n".join(lines)
+
+
 def prometheus_exposition(registry: MetricsRegistry) -> str:
     families: list[str] = []
 
     for name in sorted(registry.counters):
-        counter = registry.counters[name]
-        label_sets = counter.label_sets()
-        if not label_sets:
-            continue
-        lines: list[str] = []
-        if counter.help_text:
-            lines.append(f"# HELP {name} {_escape_help(counter.help_text)}")
-        lines.append(f"# TYPE {name} counter")
-        for labels in label_sets:
-            lines.append(_render_sample(name, labels, str(counter.value(dict(labels)))))
-        families.append("\n".join(lines))
+        family = _render_counter_family(name, registry.counters[name])
+        if family is not None:
+            families.append(family)
 
     for name in sorted(registry.histograms):
-        histogram = registry.histograms[name]
-        label_sets = histogram.label_sets()
-        if not label_sets:
-            continue
-        lines = []
-        if histogram.help_text:
-            lines.append(f"# HELP {name} {_escape_help(histogram.help_text)}")
-        lines.append(f"# TYPE {name} histogram")
-        for labels in label_sets:
-            values = dict(labels)
-            counts = histogram.bucket_counts(values)
-            for bound, count in zip(histogram.buckets, counts[:-1]):
-                lines.append(
-                    _render_sample(
-                        f"{name}_bucket",
-                        labels,
-                        str(count),
-                        ("le", _format_bound(bound)),
-                    )
-                )
-            lines.append(
-                _render_sample(f"{name}_bucket", labels, str(counts[-1]), ("le", "+Inf"))
-            )
-            lines.append(
-                _render_sample(f"{name}_sum", labels, format(histogram.total(values), ".17g"))
-            )
-            lines.append(_render_sample(f"{name}_count", labels, str(histogram.count(values))))
-        families.append("\n".join(lines))
+        family = _render_histogram_family(name, registry.histograms[name])
+        if family is not None:
+            families.append(family)
 
     if not families:
         return ""

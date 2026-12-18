@@ -7,8 +7,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
-from .chain import GateChain
-from .gates import BudgetGate, GateContext
+from .chain import ChainResult, GateChain
+from .gates import GateContext, ObservationBudgetGate
 from .ledger import ObservationLedger
 from .models import GateDecision, Observation, ToolCall
 from .tokens import clip_text, estimate_tokens
@@ -47,10 +47,14 @@ class Execution:
             f"{self.decision.gate_name}: {self.decision.reason}"
         )
 
+    @property
+    def omitted_tokens(self) -> int:
+        if self.observation is None:
+            return self.original_tokens
+        return self.original_tokens - self.observation.tokens
+
     def to_dict(self) -> dict[str, object]:
-        omitted = self.original_tokens
-        if self.observation is not None:
-            omitted -= self.observation.tokens
+        omitted = self.omitted_tokens
         return {
             "tool": self.call.name,
             "turn": self.call.turn,
@@ -80,6 +84,7 @@ class GatedToolExecutor:
         dispatcher: Dispatcher,
         *,
         refusal_limit: int = 3,
+        ledger: ObservationLedger | None = None,
     ) -> None:
         if isinstance(refusal_limit, bool) or not isinstance(refusal_limit, int):
             raise ValueError("refusal_limit must be an integer")
@@ -89,7 +94,9 @@ class GatedToolExecutor:
             raise TypeError("dispatcher must be callable")
 
         budget_gates = [
-            gate for gate in chain.gates if isinstance(gate, BudgetGate)
+            gate
+            for gate in chain.gates
+            if isinstance(gate, ObservationBudgetGate)
         ]
         if len(budget_gates) != 1:
             raise ValueError(
@@ -98,9 +105,9 @@ class GatedToolExecutor:
 
         self._chain = chain
         self._dispatcher = dispatcher
-        self._budget_gate = budget_gates[0]
+        self._budget_gate: ObservationBudgetGate = budget_gates[0]
         self._refusal_limit = refusal_limit
-        self._ledger = ObservationLedger()
+        self._ledger = ledger if ledger is not None else ObservationLedger()
         self._refusal_count = 0
         self._original_tokens = 0
         self._last_turn: int | None = None
@@ -138,44 +145,49 @@ class GatedToolExecutor:
                     f"{self._refusal_limit}"
                 ),
             )
-            return Execution(
-                call=call,
-                decision=decision,
-                evaluations=(),
+            return self._build_execution(
+                call,
+                decision,
+                (),
                 output=None,
                 observation=None,
                 original_tokens=0,
-                refusal_count=self._refusal_count,
-                closed=True,
             )
 
-        if self._last_turn is not None and call.turn < self._last_turn:
+        self._validate_and_record_turn(call.turn)
+        result = self._chain.review(call, GateContext(self._ledger))
+        if not result.decision.allow:
+            return self._denied_execution(call, result)
+        return self._run_allowed(call, result)
+
+    def _validate_and_record_turn(self, turn: int) -> None:
+        if self._last_turn is not None and turn < self._last_turn:
             raise ValueError(
                 "call turn cannot precede the latest executed turn"
             )
-        self._last_turn = call.turn
+        self._last_turn = turn
         last_turn = self._ledger.last_turn
-        if last_turn is not None and call.turn < last_turn:
+        if last_turn is not None and turn < last_turn:
             raise ValueError(
                 "call turn cannot precede the latest observation"
             )
 
-        result = self._chain.review(call, GateContext(self._ledger))
-        if not result.decision.allow:
-            self._refusal_count += 1
-            return Execution(
-                call=call,
-                decision=result.decision,
-                evaluations=result.evaluations,
-                output=None,
-                observation=None,
-                original_tokens=0,
-                refusal_count=self._refusal_count,
-                closed=self.closed,
-            )
+    def _denied_execution(
+        self, call: ToolCall, result: ChainResult
+    ) -> Execution:
+        self._refusal_count += 1
+        return self._build_execution(
+            call,
+            result.decision,
+            result.evaluations,
+            output=None,
+            observation=None,
+            original_tokens=0,
+        )
 
+    def _run_allowed(self, call: ToolCall, result: ChainResult) -> Execution:
         raw = self._dispatcher(call)
-        text = _render_output(raw)
+        text = _serialize_output(raw)
         original = estimate_tokens(text)
         remaining = self._budget_gate.limit - self._ledger.cumulative()
         clipped, truncated = clip_text(text, remaining)
@@ -187,20 +199,38 @@ class GatedToolExecutor:
             truncated=truncated,
         )
         self._original_tokens += original
-
-        return Execution(
-            call=call,
-            decision=result.decision,
-            evaluations=result.evaluations,
+        return self._build_execution(
+            call,
+            result.decision,
+            result.evaluations,
             output=clipped,
             observation=observation,
             original_tokens=original,
+        )
+
+    def _build_execution(
+        self,
+        call: ToolCall,
+        decision: GateDecision,
+        evaluations: tuple[GateDecision, ...],
+        *,
+        output: str | None,
+        observation: Observation | None,
+        original_tokens: int,
+    ) -> Execution:
+        return Execution(
+            call=call,
+            decision=decision,
+            evaluations=evaluations,
+            output=output,
+            observation=observation,
+            original_tokens=original_tokens,
             refusal_count=self._refusal_count,
             closed=self.closed,
         )
 
 
-def _render_output(value: object) -> str:
+def _serialize_output(value: object) -> str:
     if isinstance(value, str):
         return value
     try:

@@ -47,18 +47,22 @@ class Call:
 
 
 @dataclass(frozen=True, slots=True)
-class _Failure:
+class _AttemptFailure:
     kind: FailureKind
     message: str
 
 
-def _positive_int(value: object, label: str) -> int:
+_AttemptResult: TypeAlias = Ok | _AttemptFailure | DispatchError
+_CacheEntry: TypeAlias = tuple[float, Ok]
+
+
+def _validate_positive_int(value: object, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{label} must be a positive integer")
     return value
 
 
-def _non_negative_float(value: object, label: str) -> float:
+def _validate_non_negative_number(value: object, label: str) -> float:
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
@@ -69,7 +73,7 @@ def _non_negative_float(value: object, label: str) -> float:
     return float(value)
 
 
-def _arguments(args: Mapping[str, object] | None) -> dict[str, object]:
+def _copy_arguments(args: Mapping[str, object] | None) -> dict[str, object]:
     if args is None:
         return {}
     if not isinstance(args, Mapping):
@@ -77,13 +81,13 @@ def _arguments(args: Mapping[str, object] | None) -> dict[str, object]:
     return dict(args)
 
 
-def _resolve_timeout(timeout_ms: int | None) -> int | None:
+def _resolve_timeout_ms(timeout_ms: int | None) -> int | None:
     if timeout_ms is None:
         return None
-    return _positive_int(timeout_ms, "timeout_ms")
+    return _validate_positive_int(timeout_ms, "timeout_ms")
 
 
-def _check_key(key: str | None) -> str | None:
+def _validate_idempotency_key(key: str | None) -> str | None:
     if key is None:
         return None
     if not isinstance(key, str) or not key:
@@ -91,15 +95,15 @@ def _check_key(key: str | None) -> str | None:
     return key
 
 
-def _safe_exception_text(exc: BaseException) -> str:
+def _best_effort_exception_text(exc: BaseException) -> str:
     try:
         return str(exc).strip()
-    except Exception:
+    except Exception:  # exception __str__ may itself fail
         return ""
 
 
 def internal_message(name: str, exc: Exception) -> str:
-    detail = _safe_exception_text(exc)
+    detail = _best_effort_exception_text(exc)
     message = f"tool '{name}' raised {type(exc).__name__}"
     if detail:
         message += f": {detail[:200]}"
@@ -124,11 +128,13 @@ class Dispatcher:
         on_event: Callable[[dict[str, object]], None] | None = None,
     ) -> None:
         self._registry = registry
-        self._max_concurrency = _positive_int(max_concurrency, "max_concurrency")
-        self._max_attempts = _positive_int(max_attempts, "max_attempts")
-        self._base_delay = _non_negative_float(base_delay, "base_delay")
-        self._cache_ttl = _non_negative_float(cache_ttl, "cache_ttl")
-        self._max_cache_entries = _positive_int(
+        self._max_concurrency = _validate_positive_int(
+            max_concurrency, "max_concurrency"
+        )
+        self._max_attempts = _validate_positive_int(max_attempts, "max_attempts")
+        self._base_delay = _validate_non_negative_number(base_delay, "base_delay")
+        self._cache_ttl = _validate_non_negative_number(cache_ttl, "cache_ttl")
+        self._max_cache_entries = _validate_positive_int(
             max_cache_entries, "max_cache_entries"
         )
         self._sleep = sleep
@@ -137,7 +143,7 @@ class Dispatcher:
         self._on_event = on_event
         self._semaphore = asyncio.Semaphore(self._max_concurrency)
         self._pending: dict[str, asyncio.Task[DispatchOutcome]] = {}
-        self._completed: dict[str, tuple[float, Ok]] = {}
+        self._completed: dict[str, _CacheEntry] = {}
 
     async def dispatch(
         self,
@@ -148,19 +154,21 @@ class Dispatcher:
         timeout_ms: int | None = None,
         budget: Budget | None = None,
     ) -> DispatchOutcome:
-        params = _arguments(args)
-        override = _resolve_timeout(timeout_ms)
-        key = _check_key(idempotency_key)
+        params = _copy_arguments(args)
+        override = _resolve_timeout_ms(timeout_ms)
+        key = _validate_idempotency_key(idempotency_key)
 
         try:
             record = self._registry.get(name)
         except ToolNotFoundError:
-            return self._error("not_found", f"unknown tool '{name}'", 0)
+            return self._make_dispatch_error(
+                "not_found", f"unknown tool '{name}'", 0
+            )
 
         issues = self._registry.validate(name, params)
         if issues:
             detail = "; ".join(str(issue) for issue in issues)
-            return self._error(
+            return self._make_dispatch_error(
                 "schema", f"invalid arguments for tool '{name}': {detail}", 0
             )
 
@@ -195,29 +203,38 @@ class Dispatcher:
         budget: Budget | None,
         key: str,
     ) -> DispatchOutcome:
-        self._prune_completed(self._clock())
+        self._purge_expired_cache_entries(self._clock())
 
         pending = self._pending.get(key)
         if pending is not None:
             outcome: DispatchOutcome = await asyncio.shield(pending)
             return outcome
 
-        completed = self._completed.get(key)
-        if completed is not None:
-            expires_at, outcome = completed
-            if expires_at > self._clock():
-                return outcome
-            del self._completed[key]
+        cached = self._cached_outcome(key, self._clock())
+        if cached is not None:
+            return cached
 
         task = asyncio.create_task(
             self._run_with_retries(record, args, timeout_ms, budget, key)
         )
         self._pending[key] = task
-        task.add_done_callback(lambda finished: self._finish_key(key, finished))
+        task.add_done_callback(
+            lambda finished: self._finalize_keyed_dispatch(key, finished)
+        )
         result: DispatchOutcome = await asyncio.shield(task)
         return result
 
-    def _finish_key(
+    def _cached_outcome(self, key: str, now: float) -> Ok | None:
+        completed = self._completed.get(key)
+        if completed is None:
+            return None
+        expires_at, outcome = completed
+        if expires_at > now:
+            return outcome
+        del self._completed[key]
+        return None
+
+    def _finalize_keyed_dispatch(
         self, key: str, task: asyncio.Task[DispatchOutcome]
     ) -> None:
         self._pending.pop(key, None)
@@ -227,14 +244,17 @@ class Dispatcher:
             return
         outcome = task.result()
         if isinstance(outcome, Ok) and self._cache_ttl > 0:
-            now = self._clock()
-            self._prune_completed(now)
-            self._completed[key] = (now + self._cache_ttl, outcome)
-            while len(self._completed) > self._max_cache_entries:
-                oldest = next(iter(self._completed))
-                del self._completed[oldest]
+            self._store_cache_entry(key, outcome)
 
-    def _prune_completed(self, now: float) -> None:
+    def _store_cache_entry(self, key: str, outcome: Ok) -> None:
+        now = self._clock()
+        self._purge_expired_cache_entries(now)
+        self._completed[key] = (now + self._cache_ttl, outcome)
+        while len(self._completed) > self._max_cache_entries:
+            oldest = next(iter(self._completed))
+            del self._completed[oldest]
+
+    def _purge_expired_cache_entries(self, now: float) -> None:
         expired = [
             key
             for key, (expires_at, _outcome) in self._completed.items()
@@ -255,14 +275,14 @@ class Dispatcher:
         while True:
             async with self._semaphore:
                 if budget is not None and not budget.try_consume():
-                    return self._error(
+                    return self._make_dispatch_error(
                         "budget_exceeded",
                         f"tool call budget exhausted before invoking '{record.name}'",
                         attempts,
                     )
 
                 attempts += 1
-                self._emit(
+                self._emit_event(
                     {
                         "event": "dispatch.attempt",
                         "tool": record.name,
@@ -272,40 +292,22 @@ class Dispatcher:
                         "idempotency_key": idempotency_key,
                     }
                 )
+                attempt = await self._invoke_attempt(
+                    record, args, timeout_ms, attempts
+                )
+                if isinstance(attempt, Ok):
+                    return attempt
+                if isinstance(attempt, DispatchError):
+                    return attempt
+                failure = attempt
 
-                try:
-                    result = await asyncio.wait_for(
-                        record.handler(**args), timeout_ms / 1000.0
-                    )
-                except TimeoutError:
-                    failure = _Failure(
-                        "timeout",
-                        f"tool '{record.name}' timed out after {timeout_ms} ms",
-                    )
-                except TransientError as exc:
-                    detail = _safe_exception_text(exc)[:200]
-                    message = f"tool '{record.name}' failed transiently"
-                    if detail:
-                        message += f": {detail}"
-                    failure = _Failure("transient", message)
-                except Exception as exc:
-                    return self._error(
-                        "internal", internal_message(record.name, exc), attempts
-                    )
-                else:
-                    return Ok(result)
+            if not self._should_retry(record, failure, attempts):
+                return self._make_dispatch_error(
+                    failure.kind, failure.message, attempts
+                )
 
-            if failure.kind == "timeout" and not record.idempotent:
-                return self._error("timeout", failure.message, attempts)
-            if attempts >= self._max_attempts:
-                return self._error(failure.kind, failure.message, attempts)
-
-            delay = (
-                self._base_delay
-                * (4 ** (attempts - 1))
-                * (1 + 0.5 * self._jitter())
-            )
-            self._emit(
+            delay = self._retry_delay(attempts)
+            self._emit_event(
                 {
                     "event": "dispatch.retry",
                     "tool": record.name,
@@ -317,12 +319,53 @@ class Dispatcher:
             )
             await self._sleep(delay)
 
-    def _emit(self, event: dict[str, object]) -> None:
+    async def _invoke_attempt(
+        self,
+        record: ToolRecord,
+        args: Mapping[str, object],
+        timeout_ms: int,
+        attempts: int,
+    ) -> _AttemptResult:
+        try:
+            result = await asyncio.wait_for(
+                record.handler(**args), timeout_ms / 1000.0
+            )
+        except TimeoutError:
+            return _AttemptFailure(
+                "timeout",
+                f"tool '{record.name}' timed out after {timeout_ms} ms",
+            )
+        except TransientError as exc:
+            detail = _best_effort_exception_text(exc)[:200]
+            message = f"tool '{record.name}' failed transiently"
+            if detail:
+                message += f": {detail}"
+            return _AttemptFailure("transient", message)
+        except Exception as exc:
+            return self._make_dispatch_error(
+                "internal", internal_message(record.name, exc), attempts
+            )
+        return Ok(result)
+
+    def _should_retry(
+        self, record: ToolRecord, failure: _AttemptFailure, attempts: int
+    ) -> bool:
+        if failure.kind == "timeout" and not record.idempotent:
+            return False
+        return attempts < self._max_attempts
+
+    def _retry_delay(self, attempts: int) -> float:
+        growth = float(4 ** (attempts - 1))
+        return self._base_delay * growth * (1 + 0.5 * self._jitter())
+
+    def _emit_event(self, event: dict[str, object]) -> None:
         if self._on_event is not None:
             self._on_event(event)
 
     @staticmethod
-    def _error(kind: ErrorKind, message: str, attempts: int) -> DispatchError:
+    def _make_dispatch_error(
+        kind: ErrorKind, message: str, attempts: int
+    ) -> DispatchError:
         return DispatchError(kind, message, attempts, JSONRPC_CODES[kind])
 
 

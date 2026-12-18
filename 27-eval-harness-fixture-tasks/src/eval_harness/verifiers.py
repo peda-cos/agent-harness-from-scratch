@@ -75,7 +75,9 @@ class VerifierRegistry:
         return tuple(sorted(self._verifiers))
 
 
-def _reject_unknown(params: Mapping[str, object], allowed: set[str]) -> None:
+def _reject_unknown_params(
+    params: Mapping[str, object], allowed: set[str]
+) -> None:
     unknown = sorted(set(params) - allowed)
     if unknown:
         raise FixtureError(f"unknown verifier params: {unknown}")
@@ -121,7 +123,7 @@ def file_equals(
 ) -> bool:
     """Pass when the named scratch file exactly equals the expected artifact."""
 
-    _reject_unknown(params, {"path", "expected"})
+    _reject_unknown_params(params, {"path", "expected"})
     relative = _string_param(params, "path")
     expected_relative = _string_param(params, "expected")
     output_path = safe_child(scratch, relative)
@@ -144,7 +146,7 @@ def regex_match(
 ) -> bool:
     """Pass when the named scratch file contains a regex match."""
 
-    _reject_unknown(params, {"path", "pattern"})
+    _reject_unknown_params(params, {"path", "pattern"})
     relative = _string_param(params, "path")
     raw_pattern = _string_param(params, "pattern")
     try:
@@ -160,36 +162,43 @@ def regex_match(
     return bool(pattern.search(text))
 
 
-def shell_exit_zero(
-    task: FixtureTask, scratch: Path, params: Mapping[str, object]
-) -> bool:
-    """Pass when an argv command completes with exit code zero."""
-
-    _reject_unknown(params, {"command", "timeout_seconds"})
-    command = _command_param(params)
-    timeout = _timeout_param(params)
-    argv = [sys.executable if item == "{python}" else item for item in command]
-
+def _validate_command_executable(argv: list[str]) -> None:
     executable = Path(argv[0]).name.lower()
     if executable.endswith(".exe"):
         executable = executable[:-4]
     if executable in _DENIED_EXECUTABLES:
         raise FixtureError(f"verifier command is denylisted: {argv[0]!r}")
-    if not _restore_trusted_command_files(task, scratch, argv):
-        return False
 
-    environment = {
+
+def _command_environment(scratch: Path) -> dict[str, str]:
+    return {
         "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(scratch),
         "PYTHONPATH": "",
         "PYTHONIOENCODING": "utf-8",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+
+
+def shell_exit_zero(
+    task: FixtureTask, scratch: Path, params: Mapping[str, object]
+) -> bool:
+    """Pass when an argv command completes with exit code zero."""
+
+    _reject_unknown_params(params, {"command", "timeout_seconds"})
+    command = _command_param(params)
+    timeout = _timeout_param(params)
+    argv = [sys.executable if item == "{python}" else item for item in command]
+
+    _validate_command_executable(argv)
+    if not _restore_trusted_command_files(task, scratch, argv):
+        return False
+
     try:
         process = subprocess.Popen(
             argv,
             cwd=scratch,
-            env=environment,
+            env=_command_environment(scratch),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -202,29 +211,33 @@ def shell_exit_zero(
     try:
         process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        _kill_process_group(process)
-        try:
-            process.communicate(timeout=_POST_KILL_DRAIN_SECONDS)
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            for stream in (process.stdout, process.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except (OSError, ValueError):
-                        pass
-            try:
-                process.kill()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=_POST_KILL_DRAIN_SECONDS)
-            except subprocess.TimeoutExpired:
-                pass
+        _stop_process(process)
         return False
     except (OSError, ValueError) as exc:
         _kill_process_group(process)
         raise FixtureError(f"cannot run verifier command {argv!r}: {exc}") from exc
     return process.returncode == 0
+
+
+def _stop_process(process: subprocess.Popen[bytes]) -> None:
+    _kill_process_group(process)
+    try:
+        process.communicate(timeout=_POST_KILL_DRAIN_SECONDS)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=_POST_KILL_DRAIN_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _restore_trusted_command_files(

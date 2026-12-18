@@ -14,6 +14,12 @@ class Budget(Protocol):
         ...
 
 
+def _require_non_negative_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
 @dataclass(slots=True)
 class ToolCallBudget:
     """A fixed number of tool-call attempts."""
@@ -22,14 +28,8 @@ class ToolCallBudget:
     used: int = 0
 
     def __post_init__(self) -> None:
-        if isinstance(self.limit, bool) or not isinstance(self.limit, int):
-            raise ValueError("limit must be a non-negative integer")
-        if self.limit < 0:
-            raise ValueError("limit must be a non-negative integer")
-        if isinstance(self.used, bool) or not isinstance(self.used, int):
-            raise ValueError("used must be a non-negative integer")
-        if self.used < 0:
-            raise ValueError("used must be a non-negative integer")
+        self.limit = _require_non_negative_int("limit", self.limit)
+        self.used = _require_non_negative_int("used", self.used)
         if self.used > self.limit:
             raise ValueError("used must not exceed limit")
 

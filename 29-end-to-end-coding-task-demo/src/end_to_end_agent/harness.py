@@ -11,12 +11,26 @@ from types import TracebackType
 from typing import Literal
 
 from .evaluation import EvalHarness, EvalReport
-from .gates import GateChain, GateContext, PathGate, RunBudgetGate, WhitelistGate
+from .gates import (
+    ChainResult,
+    GateChain,
+    GateContext,
+    PathGate,
+    RunBudgetGate,
+    WhitelistGate,
+)
 from .ledger import ObservationLedger, clip_text, estimate_tokens
-from .metrics import Counter, Histogram, MetricsRegistry
+from .metrics import (
+    GATE_DENIALS_METRIC,
+    TOOL_LATENCY_METRIC,
+    TOOLS_CALLED_METRIC,
+    Counter,
+    Histogram,
+    MetricsRegistry,
+)
 from .models import GateDecision, RunLimits, ToolCall
 from .policy import CodingAgentPolicy, Policy
-from .sandbox import Sandbox
+from .sandbox import Sandbox, SandboxResult
 from .span import (
     AGENT_NAME,
     ERROR_TYPE,
@@ -27,6 +41,7 @@ from .span import (
     GEN_AI_TOOL_TYPE,
     GenAISpan,
     SpanBuilder,
+    tool_span_name,
 )
 from .tooling import ALLOWED_TOOLS
 
@@ -125,20 +140,21 @@ class StepDispatcher:
         self._spans = spans
         self._limits = limits
         self._tools: Counter = metrics.counter(
-            "tools_called_total",
+            TOOLS_CALLED_METRIC,
             "Total tool invocations after the gate chain allowed the call.",
         )
         self._latency: Histogram = metrics.histogram(
-            "tool_latency_ms",
+            TOOL_LATENCY_METRIC,
             "Tool execution latency in milliseconds.",
         )
         self._denials: Counter = metrics.counter(
-            "gate_denials_total",
+            GATE_DENIALS_METRIC,
             "Tool calls denied by the gate chain.",
         )
 
-    def dispatch(self, call: ToolCall, state: str) -> StepRecord:
-        attributes: dict[str, object] = {
+    @staticmethod
+    def _trace_attributes(call: ToolCall, state: str) -> dict[str, object]:
+        return {
             GEN_AI_OPERATION_NAME: "execute_tool",
             GEN_AI_AGENT_NAME: AGENT_NAME,
             GEN_AI_TOOL_NAME: call.name,
@@ -147,15 +163,28 @@ class StepDispatcher:
             "agent.step": call.step,
             "agent.state": state,
         }
-        target = ""
-        path_argument = call.arguments.get("path")
-        if isinstance(path_argument, str):
-            target = path_argument
 
-        with self._spans.span(
-            f"execute_tool {call.name}",
-            attributes,
-        ) as span:
+    @staticmethod
+    def _target_path(call: ToolCall) -> str:
+        path_argument = call.arguments.get("path")
+        return path_argument if isinstance(path_argument, str) else ""
+
+    @staticmethod
+    def _classify_status(call: ToolCall, result: SandboxResult) -> StepStatus:
+        if result.denied:
+            return "sandbox_denied"
+        if result.timed_out:
+            return "timeout"
+        if call.name == "run_tests" and result.exit_code != 0:
+            return "tests_failed"
+        if result.exit_code != 0:
+            return "error"
+        return "ok"
+
+    def dispatch(self, call: ToolCall, state: str) -> StepRecord:
+        target = self._target_path(call)
+        attributes = self._trace_attributes(call, state)
+        with self._spans.span(tool_span_name(call.name), attributes) as span:
             result = self._chain.review(
                 call,
                 GateContext(self._ledger, self._limits),
@@ -164,99 +193,134 @@ class StepDispatcher:
                 "allow" if result.allowed else "deny"
             )
             if not result.allowed:
-                self._denials.inc({"gate": result.decision.gate_name})
-                span.status = "ERROR"
-                span.status_message = result.decision.reason or "gate denied"
-                span.attributes[ERROR_TYPE] = "gate_denied"
-                span.attributes["harness.gate.denied_by"] = (
-                    result.decision.gate_name
-                )
-                span.attributes["harness.gate.reason"] = (
-                    result.decision.reason or ""
-                )
-                return StepRecord(
-                    step=call.step,
-                    state=state,
-                    tool=call.name,
-                    target=target,
-                    decision=result.decision,
-                    evaluations=result.evaluations,
-                    status="gate_denied",
-                    observation=None,
-                    observation_tokens=0,
-                    truncated=False,
-                    exit_code=None,
-                    duration_ms=0.0,
-                    span_id=span.span_id,
-                )
+                return self._denied_record(call, state, target, result, span)
+            return self._observe_allowed(call, state, target, result, span)
 
-            self._tools.inc({"tool": call.name})
-            sandbox_result = self._sandbox.execute(call)
-            self._latency.observe(
-                sandbox_result.duration_ms,
-                {"tool": call.name},
+    def _denied_record(
+        self,
+        call: ToolCall,
+        state: str,
+        target: str,
+        result: ChainResult,
+        span: GenAISpan,
+    ) -> StepRecord:
+        self._denials.inc({"gate": result.decision.gate_name})
+        span.status = "ERROR"
+        span.status_message = result.decision.reason or "gate denied"
+        span.attributes[ERROR_TYPE] = "gate_denied"
+        span.attributes["harness.gate.denied_by"] = result.decision.gate_name
+        span.attributes["harness.gate.reason"] = result.decision.reason or ""
+        return self._build_record(
+            call,
+            state,
+            target,
+            result,
+            span,
+            status="gate_denied",
+            observation=None,
+            observation_tokens=0,
+            truncated=False,
+            exit_code=None,
+            duration_ms=0.0,
+        )
+
+    def _observe_allowed(
+        self,
+        call: ToolCall,
+        state: str,
+        target: str,
+        result: ChainResult,
+        span: GenAISpan,
+    ) -> StepRecord:
+        self._tools.inc({"tool": call.name})
+        sandbox_result = self._sandbox.execute(call)
+        self._latency.observe(
+            sandbox_result.duration_ms,
+            {"tool": call.name},
+        )
+
+        observation: str | None = None
+        observation_tokens = 0
+        truncated = False
+        if not sandbox_result.denied and not sandbox_result.timed_out:
+            observation, observation_tokens, truncated = self._record_observation(
+                call, sandbox_result.output
             )
 
-            observation: str | None = None
-            observation_tokens = 0
-            truncated = False
-            if not sandbox_result.denied and not sandbox_result.timed_out:
-                remaining = max(
-                    self._limits.observation_tokens - self._ledger.cumulative(),
-                    0,
-                )
-                observation, truncated = clip_text(
-                    sandbox_result.output,
-                    remaining,
-                )
-                observation_tokens = estimate_tokens(observation)
-                self._ledger.record(
-                    call.step,
-                    call.name,
-                    observation_tokens,
-                    truncated=truncated,
-                )
-
-            if sandbox_result.denied:
-                status: StepStatus = "sandbox_denied"
-            elif sandbox_result.timed_out:
-                status = "timeout"
-            elif call.name == "run_tests" and sandbox_result.exit_code != 0:
-                status = "tests_failed"
-            elif sandbox_result.exit_code != 0:
-                status = "error"
-            else:
-                status = "ok"
-
-            span.attributes["harness.observation.tokens"] = observation_tokens
-            span.attributes["harness.observation.truncated"] = truncated
-            if sandbox_result.exit_code is not None:
-                span.attributes["harness.tool.exit_code"] = (
-                    sandbox_result.exit_code
-                )
-
-            if status in {"sandbox_denied", "timeout", "error"}:
-                span.status = "ERROR"
-                span.status_message = (
-                    sandbox_result.reason or sandbox_result.output or status
-                )
-                span.attributes[ERROR_TYPE] = status
-
-            return StepRecord(
-                step=call.step,
-                state=state,
-                tool=call.name,
-                target=target,
-                decision=result.decision,
-                evaluations=result.evaluations,
-                status=status,
-                observation=observation,
-                observation_tokens=observation_tokens,
-                truncated=truncated,
-                exit_code=sandbox_result.exit_code,
-                duration_ms=sandbox_result.duration_ms,
-                span_id=span.span_id,
+        status = self._classify_status(call, sandbox_result)
+        span.attributes["harness.observation.tokens"] = observation_tokens
+        span.attributes["harness.observation.truncated"] = truncated
+        if sandbox_result.exit_code is not None:
+            span.attributes["harness.tool.exit_code"] = (
+                sandbox_result.exit_code
             )
+        if status in {"sandbox_denied", "timeout", "error"}:
+            span.status = "ERROR"
+            span.status_message = (
+                sandbox_result.reason or sandbox_result.output or status
+            )
+            span.attributes[ERROR_TYPE] = status
+        return self._build_record(
+            call,
+            state,
+            target,
+            result,
+            span,
+            status=status,
+            observation=observation,
+            observation_tokens=observation_tokens,
+            truncated=truncated,
+            exit_code=sandbox_result.exit_code,
+            duration_ms=sandbox_result.duration_ms,
+        )
+
+    def _record_observation(
+        self, call: ToolCall, output: str
+    ) -> tuple[str, int, bool]:
+        remaining = max(
+            self._limits.observation_tokens - self._ledger.cumulative(),
+            0,
+        )
+        observation, truncated = clip_text(output, remaining)
+        observation_tokens = estimate_tokens(observation)
+        self._ledger.record(
+            call.step,
+            call.name,
+            observation_tokens,
+            truncated=truncated,
+        )
+        return observation, observation_tokens, truncated
+
+    def _build_record(
+        self,
+        call: ToolCall,
+        state: str,
+        target: str,
+        result: ChainResult,
+        span: GenAISpan,
+        *,
+        status: StepStatus,
+        observation: str | None,
+        observation_tokens: int,
+        truncated: bool,
+        exit_code: int | None,
+        duration_ms: float,
+    ) -> StepRecord:
+        return StepRecord(
+            step=call.step,
+            state=state,
+            tool=call.name,
+            target=target,
+            decision=result.decision,
+            evaluations=result.evaluations,
+            status=status,
+            observation=observation,
+            observation_tokens=observation_tokens,
+            truncated=truncated,
+            exit_code=exit_code,
+            duration_ms=duration_ms,
+            span_id=span.span_id,
+        )
 
 
 @dataclass(slots=True)
@@ -281,6 +345,15 @@ class AgentRunReport:
         return len(self.steps)
 
 
+@dataclass(slots=True)
+class _Runtime:
+    limits: RunLimits
+    metrics: MetricsRegistry
+    spans: SpanBuilder
+    ledger: ObservationLedger
+    dispatcher: StepDispatcher
+
+
 class AgentRun:
     """Drive a policy through the harness and score the resulting workspace."""
 
@@ -301,9 +374,8 @@ class AgentRun:
         self._limits = limits if limits is not None else RunLimits()
         self._trace_path = Path(trace_path) if trace_path is not None else None
 
-    def run(self) -> AgentRunReport:
+    def _build_runtime(self) -> _Runtime:
         limits = self._limits
-        policy = self._policy
         metrics = MetricsRegistry()
         spans = SpanBuilder(self._trace_path)
         ledger = ObservationLedger()
@@ -323,49 +395,96 @@ class AgentRun:
             metrics,
             limits,
         )
+        return _Runtime(
+            limits=limits,
+            metrics=metrics,
+            spans=spans,
+            ledger=ledger,
+            dispatcher=dispatcher,
+        )
 
+    def _drive_policy(
+        self, policy: Policy, dispatcher: StepDispatcher
+    ) -> tuple[list[StepRecord], str | None]:
         steps: list[StepRecord] = []
         failure_reason: str | None = None
+        while not policy.done:
+            step_number = len(steps) + 1
+            call = policy.next_call(step_number)
+            if call is None:
+                failure_reason = (
+                    f"policy produced no call in state {policy.state}"
+                )
+                break
+            if call.step != step_number:
+                raise ValueError(
+                    f"policy returned step {call.step}; expected {step_number}"
+                )
+            record = dispatcher.dispatch(call, policy.state)
+            steps.append(record)
+            if record.status == "gate_denied":
+                failure_reason = (
+                    record.decision.reason or "gate denied a tool call"
+                )
+                break
+            if record.status not in {"ok", "tests_failed"}:
+                failure_reason = (
+                    f"{record.tool} failed with status {record.status}"
+                )
+                break
+            policy.observe(
+                call,
+                record.observation or "",
+                record.exit_code,
+            )
+        return steps, failure_reason
+
+    def _evaluate_report(
+        self, report: AgentRunReport, policy_success: bool
+    ) -> None:
+        evaluation = EvalHarness(self._repo.fixture_root).evaluate(
+            report,
+            self._repo.root,
+        )
+        report.eval_report = evaluation
+        report.success = policy_success and evaluation.passed
+
+    @staticmethod
+    def _annotate_root_span(
+        root: GenAISpan,
+        report: AgentRunReport,
+        failure_reason: str | None,
+    ) -> None:
+        root.attributes.update(
+            {
+                "harness.steps": report.step_count,
+                "harness.gate_denials": report.gate_denials,
+                "harness.observation_tokens": report.observation_tokens,
+                "harness.success": report.success,
+            }
+        )
+        if report.success:
+            root.status = "OK"
+        else:
+            root.status = "ERROR"
+            root.status_message = failure_reason or "evaluation failed"
+            root.attributes[ERROR_TYPE] = "agent_failure"
+
+    def run(self) -> AgentRunReport:
+        runtime = self._build_runtime()
+        policy = self._policy
         root_attributes: dict[str, object] = {
             GEN_AI_OPERATION_NAME: "invoke_agent",
             GEN_AI_AGENT_NAME: AGENT_NAME,
             "agent.task": "fix-fizzbuzz-off-by-one",
         }
-
-        with spans.span(
+        with runtime.spans.span(
             f"invoke_agent {AGENT_NAME}",
             root_attributes,
         ) as root:
-            while not policy.done:
-                step_number = len(steps) + 1
-                call = policy.next_call(step_number)
-                if call is None:
-                    failure_reason = (
-                        f"policy produced no call in state {policy.state}"
-                    )
-                    break
-                if call.step != step_number:
-                    raise ValueError(
-                        f"policy returned step {call.step}; expected {step_number}"
-                    )
-                record = dispatcher.dispatch(call, policy.state)
-                steps.append(record)
-                if record.status == "gate_denied":
-                    failure_reason = (
-                        record.decision.reason or "gate denied a tool call"
-                    )
-                    break
-                if record.status not in {"ok", "tests_failed"}:
-                    failure_reason = (
-                        f"{record.tool} failed with status {record.status}"
-                    )
-                    break
-                policy.observe(
-                    call,
-                    record.observation or "",
-                    record.exit_code,
-                )
-
+            steps, failure_reason = self._drive_policy(
+                policy, runtime.dispatcher
+            )
             policy_success = (
                 policy.state == "SUCCESS" and failure_reason is None
             )
@@ -374,7 +493,6 @@ class AgentRun:
                     policy.failure_reason
                     or f"policy halted in state {policy.state}"
                 )
-
             report = AgentRunReport(
                 success=False,
                 policy_success=policy_success,
@@ -384,38 +502,18 @@ class AgentRun:
                 gate_denials=sum(
                     1 for step in steps if step.status == "gate_denied"
                 ),
-                observation_tokens=ledger.cumulative(),
-                limits=limits,
-                metrics=metrics,
-                spans=tuple(spans.spans),
+                observation_tokens=runtime.ledger.cumulative(),
+                limits=runtime.limits,
+                metrics=runtime.metrics,
+                spans=tuple(runtime.spans.spans),
                 root_span_id=root.span_id,
-                trace_id=spans.trace_id,
-                trace_path=spans.export_path,
+                trace_id=runtime.spans.trace_id,
+                trace_path=runtime.spans.export_path,
                 eval_report=None,
             )
-            evaluation = EvalHarness(self._repo.fixture_root).evaluate(
-                report,
-                self._repo.root,
-            )
-            report.eval_report = evaluation
-            report.success = policy_success and evaluation.passed
-
-            root.attributes.update(
-                {
-                    "harness.steps": report.step_count,
-                    "harness.gate_denials": report.gate_denials,
-                    "harness.observation_tokens": report.observation_tokens,
-                    "harness.success": report.success,
-                }
-            )
-            if report.success:
-                root.status = "OK"
-            else:
-                root.status = "ERROR"
-                root.status_message = failure_reason or "evaluation failed"
-                root.attributes[ERROR_TYPE] = "agent_failure"
-
-        report.spans = tuple(spans.spans)
+            self._evaluate_report(report, policy_success)
+            self._annotate_root_span(root, report, failure_reason)
+        report.spans = tuple(runtime.spans.spans)
         return report
 
 

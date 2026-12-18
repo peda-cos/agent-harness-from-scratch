@@ -173,7 +173,17 @@ _BUDGET_MESSAGES: Final[Mapping[BudgetLimit, str]] = MappingProxyType(
 )
 
 
-def _plan_data(plan: Sequence[PlanStep]) -> list[dict[str, Any]]:
+def _planner_failure_message(exc: Exception) -> str:
+    try:
+        detail = str(exc)
+    except Exception:  # a broken __str__ must not mask the planner failure
+        detail = ""
+    return (
+        f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    )
+
+
+def _serialize_plan(plan: Sequence[PlanStep]) -> list[dict[str, Any]]:
     return [
         {
             "step_id": step.step_id,
@@ -267,7 +277,7 @@ class HarnessLoop:
         self._events.append(EventType.SESSION_START, {"goal": goal})
         self._transition(State.PLANNING, "run")
         self._gen = self._session(goal)
-        return self._advance(_START)
+        return self._advance_generator(_START)
 
     def resume(
         self,
@@ -292,7 +302,7 @@ class HarnessLoop:
                 raise ProtocolError(
                     f"ToolResult.call_id {payload.call_id!r} does not match {expected!r}"
                 )
-            return self._advance(payload)
+            return self._advance_generator(payload)
 
         if not isinstance(payload, ResumeDecision):
             raise ProtocolError("pause pulls require a ResumeDecision")
@@ -303,7 +313,7 @@ class HarnessLoop:
             raise ProtocolError(
                 "pause extension must be a BudgetExtension or None"
             )
-        self._validate_extension(pull.pause, extension)
+        self._validate_budget_extension(pull.pause, extension)
         if extension is not None:
             if self._budget is None:
                 raise IllegalTransition("session has no active budget")
@@ -313,7 +323,7 @@ class HarnessLoop:
                 raise BudgetNotExtended(
                     f"invalid budget extension: {exc}"
                 ) from exc
-        return self._advance(payload)
+        return self._advance_generator(payload)
 
     def close(self) -> SessionResult:
         """Close a paused session; only legal while the loop is paused."""
@@ -323,12 +333,12 @@ class HarnessLoop:
             raise IllegalTransition("close() requires a pause pull")
         if self._finished or self._gen is None:
             raise IllegalTransition("session is already complete")
-        outcome = self._advance(_CLOSE)
+        outcome = self._advance_generator(_CLOSE)
         if not isinstance(outcome, SessionResult):
             raise RuntimeError("close() did not finish the session")
         return outcome
 
-    def _advance(self, value: object) -> PullRequest | SessionResult:
+    def _advance_generator(self, value: object) -> PullRequest | SessionResult:
         generator = self._gen
         if generator is None:
             raise IllegalTransition("session is not runnable")
@@ -361,9 +371,19 @@ class HarnessLoop:
         self,
         goal: str,
     ) -> Generator[PullRequest, SendValue, SessionResult]:
-        yield from self._maybe_wall_pause()
+        yield from self._pause_if_wall_clock_exceeded()
+        prepared = yield from self._prepare_plan(goal)
+        if isinstance(prepared, SessionResult):
+            return prepared
+        self._transition(State.EXECUTING, "plan_committed")
+        yield from self._pause_if_wall_clock_exceeded()
+        return (yield from self._run_steps(prepared))
 
-        before_plan = self._fire(HookTopic.BEFORE_PLAN, {"goal": goal})
+    def _prepare_plan(
+        self,
+        goal: str,
+    ) -> Generator[PullRequest, SendValue, tuple[PlanStep, ...] | SessionResult]:
+        before_plan = self._fire_hook(HookTopic.BEFORE_PLAN, {"goal": goal})
         if before_plan.failure is not None:
             return self._finish(Outcome.ABORTED, trigger="aborted")
         if before_plan.pause_requested:
@@ -373,7 +393,7 @@ class HarnessLoop:
             )
         planned_goal = before_plan.payload.get("goal")
         if not isinstance(planned_goal, str) or not planned_goal.strip():
-            self._record_on_error(
+            self._invoke_on_error_hook(
                 HookFailure(
                     topic=HookTopic.BEFORE_PLAN,
                     hook="goal",
@@ -385,26 +405,17 @@ class HarnessLoop:
         try:
             raw_plan = tuple(self._planner.plan(planned_goal))
         except Exception as exc:
-            try:
-                detail = str(exc)
-            except Exception:
-                detail = ""
-            message = (
-                f"{type(exc).__name__}: {detail}"
-                if detail
-                else type(exc).__name__
-            )
-            self._record_on_error(
+            self._invoke_on_error_hook(
                 HookFailure(
                     topic=HookTopic.BEFORE_PLAN,
                     hook="planner",
-                    message=message,
+                    message=_planner_failure_message(exc),
                 )
             )
             return self._finish(Outcome.ABORTED, trigger="aborted")
-        draft = self._parse_plan(raw_plan)
+        draft = self._coerce_plan(raw_plan)
         if draft is None:
-            self._record_on_error(
+            self._invoke_on_error_hook(
                 HookFailure(
                     topic=HookTopic.BEFORE_PLAN,
                     hook="planner",
@@ -416,10 +427,10 @@ class HarnessLoop:
             return self._finish(Outcome.ABORTED, trigger="aborted")
         self._events.append(
             EventType.PLAN_DRAFT,
-            {"goal": planned_goal, "plan": _plan_data(draft)},
+            {"goal": planned_goal, "plan": _serialize_plan(draft)},
         )
 
-        after_plan = self._fire(
+        after_plan = self._fire_hook(
             HookTopic.AFTER_PLAN,
             {"goal": planned_goal, "plan": list(draft)},
         )
@@ -431,9 +442,9 @@ class HarnessLoop:
                 message="after_plan requested review",
             )
 
-        plan = self._parse_plan(after_plan.payload.get("plan"))
+        plan = self._coerce_plan(after_plan.payload.get("plan"))
         if plan is None:
-            self._record_on_error(
+            self._invoke_on_error_hook(
                 HookFailure(
                     topic=HookTopic.AFTER_PLAN,
                     hook="plan",
@@ -444,10 +455,8 @@ class HarnessLoop:
         if not plan:
             return self._finish(Outcome.NO_PLAN, trigger="no_plan")
 
-        self._events.append(EventType.PLAN_COMMIT, {"plan": _plan_data(plan)})
-        self._transition(State.EXECUTING, "plan_committed")
-        yield from self._maybe_wall_pause()
-        return (yield from self._run_steps(plan))
+        self._events.append(EventType.PLAN_COMMIT, {"plan": _serialize_plan(plan)})
+        return plan
 
     def _run_steps(
         self,
@@ -458,9 +467,9 @@ class HarnessLoop:
             raise RuntimeError("step loop without a budget")
         total = len(plan)
         for index, step in enumerate(plan):
-            yield from self._maybe_wall_pause()
+            yield from self._pause_if_wall_clock_exceeded()
             while (limit := budget.try_start_turn()) is not None:
-                yield from self._budget_pause(limit)
+                yield from self._pause_for_budget_limit(limit)
 
             self._events.append(
                 EventType.STEP_START,
@@ -471,194 +480,54 @@ class HarnessLoop:
                     "requires_tool": step.tool is not None,
                 },
             )
+            advanced = yield from self._execute_step(index, step, budget, total)
+            if advanced is not None:
+                return advanced
 
-            if self._skip_next:
-                self._skip_next = False
-                self._transition(State.REFLECTING, "step_finished")
-                self._end_step(index, step, StepStatus.SKIPPED)
-                advanced = yield from self._reflection_advance(index, total)
-                if advanced is not None:
-                    return advanced
-                continue
+        raise RuntimeError("planner returned no steps after plan commit")
 
-            before_step = self._fire(
-                HookTopic.BEFORE_STEP,
-                {"index": index, "step": step},
+    def _execute_step(
+        self,
+        index: int,
+        step: PlanStep,
+        budget: Budget,
+        total: int,
+    ) -> Generator[PullRequest, SendValue, SessionResult | None]:
+        if self._skip_next:
+            self._skip_next = False
+            return (yield from self._finish_step(
+                index, step, total, StepStatus.SKIPPED
+            ))
+
+        before_step = self._fire_hook(
+            HookTopic.BEFORE_STEP,
+            {"index": index, "step": step},
+        )
+        if before_step.failure is not None:
+            return (yield from self._finish_step(
+                index, step, total, StepStatus.FAILED
+            ))
+        if before_step.pause_requested:
+            yield from self._pause(
+                PauseReason.HOOK_REVIEW,
+                message="before_step requested review",
             )
-            if before_step.failure is not None:
-                self._transition(State.REFLECTING, "step_finished")
-                self._end_step(index, step, StepStatus.FAILED)
-                advanced = yield from self._reflection_advance(index, total)
-                if advanced is not None:
-                    return advanced
-                continue
-            if before_step.pause_requested:
-                yield from self._pause(
-                    PauseReason.HOOK_REVIEW,
-                    message="before_step requested review",
-                )
-            if before_step.skip_next_step:
-                self._transition(State.REFLECTING, "step_finished")
-                self._end_step(index, step, StepStatus.SKIPPED)
-                advanced = yield from self._reflection_advance(index, total)
-                if advanced is not None:
-                    return advanced
-                continue
+        if before_step.skip_next_step:
+            return (yield from self._finish_step(
+                index, step, total, StepStatus.SKIPPED
+            ))
 
-            if step.tool is None:
-                self._transition(State.REFLECTING, "step_finished")
-                yield from self._maybe_wall_pause()
-                status = StepStatus.SUCCESS
-                after_step = self._fire(
-                    HookTopic.AFTER_STEP,
-                    {
-                        "index": index,
-                        "step": step,
-                        "status": status,
-                        "tool_result": None,
-                    },
-                )
-                if after_step.failure is not None:
-                    status = StepStatus.FAILED
-                if after_step.pause_requested:
-                    yield from self._pause(
-                        PauseReason.HOOK_REVIEW,
-                        message="after_step requested review",
-                    )
-                if after_step.skip_next_step:
-                    self._skip_next = True
-                self._end_step(index, step, status)
-                advanced = yield from self._reflection_advance(index, total)
-                if advanced is not None:
-                    return advanced
-                continue
-
-            call = ToolCall(
-                call_id=f"call-{index + 1}",
-                tool=step.tool,
-                arguments=step.arguments,
-            )
-            before_tool = self._fire(
-                HookTopic.BEFORE_TOOL_CALL,
-                {"index": index, "step": step, "call": call},
-            )
-            if before_tool.failure is not None:
-                self._emit_tool_error(
-                    index,
-                    call.call_id,
-                    before_tool.failure.message,
-                    "hook",
-                    before_tool.failure,
-                )
-                self._transition(State.REFLECTING, "step_finished")
-                self._end_step(index, step, StepStatus.FAILED)
-                advanced = yield from self._reflection_advance(index, total)
-                if advanced is not None:
-                    return advanced
-                continue
-            if before_tool.pause_requested:
-                yield from self._pause(
-                    PauseReason.HOOK_REVIEW,
-                    message="before_tool_call requested review",
-                )
-
-            mutated_call = before_tool.payload.get("call")
-            if not isinstance(mutated_call, ToolCall):
-                failure = HookFailure(
-                    topic=HookTopic.BEFORE_TOOL_CALL,
-                    hook="call",
-                    message="ProtocolError: before_tool_call payload['call'] must be a ToolCall",
-                )
-                self._record_on_error(failure)
-                self._emit_tool_error(
-                    index,
-                    call.call_id,
-                    failure.message,
-                    "hook",
-                    failure,
-                )
-                self._transition(State.REFLECTING, "step_finished")
-                self._end_step(index, step, StepStatus.FAILED)
-                advanced = yield from self._reflection_advance(index, total)
-                if advanced is not None:
-                    return advanced
-                continue
-            call = mutated_call
-
-            while (limit := budget.try_call_tool()) is not None:
-                yield from self._budget_pause(limit)
-
-            self._events.append(
-                EventType.TOOL_CALL,
-                {
-                    "index": index,
-                    "call_id": call.call_id,
-                    "tool": call.tool,
-                    "arguments": dict(call.arguments),
-                },
-            )
-            self._transition(State.AWAITING_TOOL, "tool_requested")
-            yield from self._maybe_wall_pause()
-
-            pull = PullRequest(
-                kind=PullKind.TOOL,
-                session_id=self._session_id,
-                state=State.AWAITING_TOOL,
-                event_offset=len(self._events.events),
-                budget=budget.snapshot(self._clock()),
-                call=call,
-            )
-            received = yield pull
-
-            if isinstance(received, _CloseSignal):
-                raise _CloseSession
-            if not isinstance(received, ToolResult):
-                raise ProtocolError("tool pull requires a ToolResult")
-            if received.call_id != call.call_id:
-                raise ProtocolError(
-                    f"ToolResult.call_id {received.call_id!r} does not match {call.call_id!r}"
-                )
-
-            self._emit_tool_result(index, received)
-            self._transition(State.REFLECTING, "tool_result")
-            yield from self._maybe_wall_pause()
-
-            after_tool = self._fire(
-                HookTopic.AFTER_TOOL_CALL,
-                {
-                    "index": index,
-                    "step": step,
-                    "call": call,
-                    "result": received,
-                },
-            )
-            if after_tool.failure is not None:
-                self._emit_tool_error(
-                    index,
-                    call.call_id,
-                    after_tool.failure.message,
-                    "hook",
-                    after_tool.failure,
-                )
-                self._end_step(index, step, StepStatus.FAILED)
-                advanced = yield from self._reflection_advance(index, total)
-                if advanced is not None:
-                    return advanced
-                continue
-            if after_tool.pause_requested:
-                yield from self._pause(
-                    PauseReason.HOOK_REVIEW,
-                    message="after_tool_call requested review",
-                )
-
-            status = StepStatus.SUCCESS if received.ok else StepStatus.FAILED
-            after_step = self._fire(
+        if step.tool is None:
+            self._transition(State.REFLECTING, "step_finished")
+            yield from self._pause_if_wall_clock_exceeded()
+            status = StepStatus.SUCCESS
+            after_step = self._fire_hook(
                 HookTopic.AFTER_STEP,
                 {
                     "index": index,
                     "step": step,
                     "status": status,
-                    "tool_result": received,
+                    "tool_result": None,
                 },
             )
             if after_step.failure is not None:
@@ -670,19 +539,166 @@ class HarnessLoop:
                 )
             if after_step.skip_next_step:
                 self._skip_next = True
-            self._end_step(index, step, status)
-            advanced = yield from self._reflection_advance(index, total)
-            if advanced is not None:
-                return advanced
+            self._record_step_end(index, step, status)
+            return (yield from self._reflection_advance(index, total))
 
-        raise RuntimeError("planner returned no steps after plan commit")
+        call = ToolCall(
+            call_id=f"call-{index + 1}",
+            tool=step.tool,
+            arguments=step.arguments,
+        )
+        before_tool = self._fire_hook(
+            HookTopic.BEFORE_TOOL_CALL,
+            {"index": index, "step": step, "call": call},
+        )
+        if before_tool.failure is not None:
+            self._record_tool_error(
+                index,
+                call.call_id,
+                before_tool.failure.message,
+                "hook",
+                before_tool.failure,
+            )
+            return (yield from self._finish_step(
+                index, step, total, StepStatus.FAILED
+            ))
+        if before_tool.pause_requested:
+            yield from self._pause(
+                PauseReason.HOOK_REVIEW,
+                message="before_tool_call requested review",
+            )
+
+        mutated_call = before_tool.payload.get("call")
+        if not isinstance(mutated_call, ToolCall):
+            failure = HookFailure(
+                topic=HookTopic.BEFORE_TOOL_CALL,
+                hook="call",
+                message="ProtocolError: before_tool_call payload['call'] must be a ToolCall",
+            )
+            self._invoke_on_error_hook(failure)
+            self._record_tool_error(
+                index,
+                call.call_id,
+                failure.message,
+                "hook",
+                failure,
+            )
+            return (yield from self._finish_step(
+                index, step, total, StepStatus.FAILED
+            ))
+        call = mutated_call
+
+        while (limit := budget.try_call_tool()) is not None:
+            yield from self._pause_for_budget_limit(limit)
+
+        self._events.append(
+            EventType.TOOL_CALL,
+            {
+                "index": index,
+                "call_id": call.call_id,
+                "tool": call.tool,
+                "arguments": dict(call.arguments),
+            },
+        )
+        self._transition(State.AWAITING_TOOL, "tool_requested")
+        yield from self._pause_if_wall_clock_exceeded()
+
+        pull = PullRequest(
+            kind=PullKind.TOOL,
+            session_id=self._session_id,
+            state=State.AWAITING_TOOL,
+            event_offset=len(self._events.events),
+            budget=budget.snapshot(self._clock()),
+            call=call,
+        )
+        received = yield pull
+
+        if isinstance(received, _CloseSignal):
+            raise _CloseSession
+        if not isinstance(received, ToolResult):
+            raise ProtocolError("tool pull requires a ToolResult")
+        if received.call_id != call.call_id:
+            raise ProtocolError(
+                f"ToolResult.call_id {received.call_id!r} does not match {call.call_id!r}"
+            )
+
+        self._emit_tool_result(index, received)
+        self._transition(State.REFLECTING, "tool_result")
+        yield from self._pause_if_wall_clock_exceeded()
+
+        after_tool = self._fire_hook(
+            HookTopic.AFTER_TOOL_CALL,
+            {
+                "index": index,
+                "step": step,
+                "call": call,
+                "result": received,
+            },
+        )
+        if after_tool.failure is not None:
+            self._record_tool_error(
+                index,
+                call.call_id,
+                after_tool.failure.message,
+                "hook",
+                after_tool.failure,
+            )
+            return (yield from self._finish_step(
+                index,
+                step,
+                total,
+                StepStatus.FAILED,
+                transition=False,
+            ))
+        if after_tool.pause_requested:
+            yield from self._pause(
+                PauseReason.HOOK_REVIEW,
+                message="after_tool_call requested review",
+            )
+
+        status = StepStatus.SUCCESS if received.ok else StepStatus.FAILED
+        after_step = self._fire_hook(
+            HookTopic.AFTER_STEP,
+            {
+                "index": index,
+                "step": step,
+                "status": status,
+                "tool_result": received,
+            },
+        )
+        if after_step.failure is not None:
+            status = StepStatus.FAILED
+        if after_step.pause_requested:
+            yield from self._pause(
+                PauseReason.HOOK_REVIEW,
+                message="after_step requested review",
+            )
+        if after_step.skip_next_step:
+            self._skip_next = True
+        return (yield from self._finish_step(
+            index, step, total, status, transition=False
+        ))
+
+    def _finish_step(
+        self,
+        index: int,
+        step: PlanStep,
+        total: int,
+        status: StepStatus,
+        *,
+        transition: bool = True,
+    ) -> Generator[PullRequest, SendValue, SessionResult | None]:
+        if transition:
+            self._transition(State.REFLECTING, "step_finished")
+        self._record_step_end(index, step, status)
+        return (yield from self._reflection_advance(index, total))
 
     def _reflection_advance(
         self,
         index: int,
         total: int,
     ) -> Generator[PullRequest, SendValue, SessionResult | None]:
-        yield from self._maybe_wall_pause()
+        yield from self._pause_if_wall_clock_exceeded()
         if index + 1 >= total:
             outcome = (
                 Outcome.INCOMPLETE
@@ -711,7 +727,7 @@ class HarnessLoop:
             raise RuntimeError("session finished without a budget")
         snapshot = self._budget.snapshot(self._clock())
 
-        self._fire(
+        self._fire_hook(
             HookTopic.ON_COMPLETE,
             {
                 "outcome": outcome,
@@ -749,7 +765,7 @@ class HarnessLoop:
         self._result = result
         return result
 
-    def _fire(
+    def _fire_hook(
         self,
         topic: HookTopic,
         payload: dict[str, Any],
@@ -763,10 +779,10 @@ class HarnessLoop:
             payload=payload,
         )
         if outcome.failure is not None and not safe:
-            self._record_on_error(outcome.failure)
+            self._invoke_on_error_hook(outcome.failure)
         return outcome
 
-    def _record_on_error(self, failure: HookFailure) -> None:
+    def _invoke_on_error_hook(self, failure: HookFailure) -> None:
         self._hooks.fire(
             HookTopic.ON_ERROR,
             session_id=self._session_id,
@@ -774,7 +790,7 @@ class HarnessLoop:
             payload={"failure": failure},
         )
 
-    def _budget_pause(
+    def _pause_for_budget_limit(
         self,
         limit: BudgetLimit,
     ) -> Generator[PullRequest, SendValue, None]:
@@ -783,7 +799,7 @@ class HarnessLoop:
         if limit is BudgetLimit.WALL_CLOCK:
             self._wall_hit = False
         snapshot = self._budget.snapshot(self._clock())
-        self._fire(
+        self._fire_hook(
             HookTopic.ON_BUDGET_EXCEEDED,
             {"limit": limit, "budget": snapshot},
             safe=True,
@@ -826,7 +842,7 @@ class HarnessLoop:
         )
         self._paused = True
         self._resume_state = resume_state
-        self._fire(
+        self._fire_hook(
             HookTopic.ON_PAUSE,
             {"pause": pause, "budget": snapshot},
             safe=True,
@@ -861,13 +877,13 @@ class HarnessLoop:
         self._transition(resume_state, "resume")
         self._paused = False
         self._resume_state = None
-        yield from self._maybe_wall_pause()
+        yield from self._pause_if_wall_clock_exceeded()
         return received
 
-    def _maybe_wall_pause(self) -> Generator[PullRequest, SendValue, None]:
+    def _pause_if_wall_clock_exceeded(self) -> Generator[PullRequest, SendValue, None]:
         while self._wall_hit:
             self._wall_hit = False
-            yield from self._budget_pause(BudgetLimit.WALL_CLOCK)
+            yield from self._pause_for_budget_limit(BudgetLimit.WALL_CLOCK)
 
     def _transition(
         self,
@@ -902,7 +918,7 @@ class HarnessLoop:
             )
         )
 
-    def _validate_extension(
+    def _validate_budget_extension(
         self,
         pause: PauseInfo,
         extension: BudgetExtension | None,
@@ -925,7 +941,7 @@ class HarnessLoop:
                 "wall-clock pause requires additional wall-clock seconds"
             )
 
-    def _parse_plan(self, value: object) -> tuple[PlanStep, ...] | None:
+    def _coerce_plan(self, value: object) -> tuple[PlanStep, ...] | None:
         if isinstance(value, (str, bytes, bytearray)):
             return None
         if not isinstance(value, Sequence):
@@ -937,7 +953,7 @@ class HarnessLoop:
             steps.append(item)
         return tuple(steps)
 
-    def _end_step(self, index: int, step: PlanStep, status: StepStatus) -> None:
+    def _record_step_end(self, index: int, step: PlanStep, status: StepStatus) -> None:
         self._events.append(
             EventType.STEP_END,
             {
@@ -975,7 +991,7 @@ class HarnessLoop:
                 },
             )
 
-    def _emit_tool_error(
+    def _record_tool_error(
         self,
         index: int,
         call_id: str,

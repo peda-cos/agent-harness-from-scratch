@@ -22,6 +22,15 @@ TERMINAL_STATES = frozenset({"SUCCESS", "FAILURE"})
 FAILURE_SIGNATURE = re.compile(r"fizzbuzz\(15\) must end with 'FizzBuzz'")
 OFF_BY_ONE = re.compile(r"for number in range\(1, n\):")
 FIXED_LINE = "for number in range(1, n + 1):"
+_EXPECTED_TOOL_BY_STATE: dict[PolicyState, str] = {
+    "SURVEY": "read_file",
+    "RUN_TESTS": "run_tests",
+    "INSPECT": "read_file",
+    "FIX": "write_file",
+    "VERIFY": "run_tests",
+    "SUCCESS": "",
+    "FAILURE": "",
+}
 
 
 class Policy(Protocol):
@@ -96,15 +105,7 @@ class CodingAgentPolicy:
     ) -> None:
         if self.done:
             raise ValueError("policy has already halted")
-        expected_tool = {
-            "SURVEY": "read_file",
-            "RUN_TESTS": "run_tests",
-            "INSPECT": "read_file",
-            "FIX": "write_file",
-            "VERIFY": "run_tests",
-            "SUCCESS": "",
-            "FAILURE": "",
-        }[self._state]
+        expected_tool = _EXPECTED_TOOL_BY_STATE[self._state]
         if call.name != expected_tool:
             raise ValueError(
                 f"state {self._state} expected tool {expected_tool!r}, "
@@ -114,40 +115,56 @@ class CodingAgentPolicy:
         if self._state == "SURVEY":
             self._state = "RUN_TESTS"
         elif self._state == "RUN_TESTS":
-            if exit_code == 0:
-                self._state = "SUCCESS"
-            elif exit_code is not None and FAILURE_SIGNATURE.search(observation):
-                self._state = "INSPECT"
-            else:
-                self._fail("unrecognized test failure")
+            self._handle_initial_tests(observation, exit_code)
         elif self._state == "INSPECT":
-            if exit_code != 0:
-                self._fail("could not read the failing source")
-            elif (
-                TRUNCATION_MARKER in observation
-                or "def fizzbuzz(" not in observation
-                or not observation.endswith("return values\n")
-            ):
-                self._fail("source observation was incomplete or truncated")
-            elif not OFF_BY_ONE.search(observation):
-                self._fail("source does not contain the known off-by-one")
-            else:
-                self._fixed_source = OFF_BY_ONE.sub(
-                    FIXED_LINE,
-                    observation,
-                    count=1,
-                )
-                self._state = "FIX"
+            self._handle_inspection(observation, exit_code)
         elif self._state == "FIX":
-            if exit_code != 0:
-                self._fail("could not write the corrected source")
-            else:
-                self._state = "VERIFY"
+            self._handle_fix(exit_code)
         elif self._state == "VERIFY":
-            if exit_code == 0:
-                self._state = "SUCCESS"
-            else:
-                self._fail("tests still fail after the fix")
+            self._handle_verification(exit_code)
+
+    def _handle_initial_tests(
+        self, observation: str, exit_code: int | None
+    ) -> None:
+        if exit_code == 0:
+            self._state = "SUCCESS"
+        elif exit_code is not None and FAILURE_SIGNATURE.search(observation):
+            self._state = "INSPECT"
+        else:
+            self._fail("unrecognized test failure")
+
+    def _handle_inspection(
+        self, observation: str, exit_code: int | None
+    ) -> None:
+        if exit_code != 0:
+            self._fail("could not read the failing source")
+        elif (
+            TRUNCATION_MARKER in observation
+            or "def fizzbuzz(" not in observation
+            or not observation.endswith("return values\n")
+        ):
+            self._fail("source observation was incomplete or truncated")
+        elif not OFF_BY_ONE.search(observation):
+            self._fail("source does not contain the known off-by-one")
+        else:
+            self._fixed_source = OFF_BY_ONE.sub(
+                FIXED_LINE,
+                observation,
+                count=1,
+            )
+            self._state = "FIX"
+
+    def _handle_fix(self, exit_code: int | None) -> None:
+        if exit_code != 0:
+            self._fail("could not write the corrected source")
+        else:
+            self._state = "VERIFY"
+
+    def _handle_verification(self, exit_code: int | None) -> None:
+        if exit_code == 0:
+            self._state = "SUCCESS"
+        else:
+            self._fail("tests still fail after the fix")
 
     def _fail(self, reason: str) -> None:
         self._state = "FAILURE"
