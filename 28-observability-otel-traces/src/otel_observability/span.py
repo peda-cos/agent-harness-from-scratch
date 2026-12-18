@@ -87,6 +87,19 @@ def new_span_id() -> str:
     return _random_hex(16)
 
 
+def _validate_identifier(value: object, length: int, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != length
+        or any(character not in "0123456789abcdef" for character in value)
+        or all(character == "0" for character in value)
+    ):
+        raise ValueError(
+            f"{label} must be {length} lowercase hex characters and non-zero"
+        )
+    return value
+
+
 _ACTIVE_BUILDER: ContextVar[SpanBuilder | None] = ContextVar(
     "otel_active_builder", default=None
 )
@@ -105,7 +118,11 @@ class SpanBuilder:
     ) -> None:
         self.exporter = exporter
         self.metrics = metrics if metrics is not None else MetricsRegistry()
-        self.trace_id = trace_id if trace_id is not None else new_trace_id()
+        self.trace_id = (
+            _validate_identifier(trace_id, 32, "trace_id")
+            if trace_id is not None
+            else new_trace_id()
+        )
         self._current: ContextVar[GenAISpan | None] = ContextVar(
             f"otel_current_span_{id(self)}", default=None
         )
@@ -152,7 +169,9 @@ class SpanContext:
             parent_span_id = self.parent.span_id
             trace_id = self.parent.trace_id
         elif isinstance(self.parent, str):
-            parent_span_id = self.parent
+            parent_span_id = _validate_identifier(
+                self.parent, 16, "parent span_id"
+            )
             trace_id = current.trace_id if current is not None else self.builder.trace_id
         elif current is not None:
             parent_span_id = current.span_id

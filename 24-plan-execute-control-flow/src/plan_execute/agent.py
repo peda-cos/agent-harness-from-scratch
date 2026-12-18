@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 
 from .models import (
@@ -128,7 +129,7 @@ class PlanExecuteAgent:
                     "revision": revision,
                     "step_id": step.id,
                     "tool_name": step.tool_name,
-                    "args": dict(step.args),
+                    "args": copy.deepcopy(step.args),
                     "expected_outcome": step.expected_outcome,
                 }
                 events.append(started)
@@ -136,11 +137,16 @@ class PlanExecuteAgent:
 
                 try:
                     value = self._dispatcher.dispatch(
-                        step.tool_name, dict(step.args)
+                        step.tool_name, copy.deepcopy(step.args)
                     )
                 except Exception as exc:
                     message = str(exc).strip() or type(exc).__name__
-                    executed = replace(step, result=None, error=message)
+                    executed = replace(
+                        step,
+                        result=None,
+                        error=message,
+                        _executed=True,
+                    )
                     history.append(executed)
                     events.append(
                         {
@@ -153,7 +159,12 @@ class PlanExecuteAgent:
                     last_error = message
                     break
 
-                executed = replace(step, result=value, error=None)
+                executed = replace(
+                    step,
+                    result=value,
+                    error=None,
+                    _executed=True,
+                )
                 history.append(executed)
                 events.append(
                     {
@@ -176,6 +187,24 @@ class PlanExecuteAgent:
                 return SessionResult(
                     status="completed",
                     reason="goal_met",
+                    history=history,
+                    revisions=revisions,
+                    events=events,
+                )
+
+            if steps_used >= self.max_steps:
+                events.append(
+                    self._session_event(
+                        "session.failed",
+                        "failed",
+                        "step_budget",
+                        steps_used,
+                        replans_used,
+                    )
+                )
+                return SessionResult(
+                    status="failed",
+                    reason="step_budget",
                     history=history,
                     revisions=revisions,
                     events=events,

@@ -13,6 +13,21 @@ from dataclasses import dataclass
 from .contract import BudgetLimit
 
 
+def _validate_integer(name: str, value: object, *, minimum: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+
+
+def _validate_clock(name: str, value: object, *, positive: bool) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    if not math.isfinite(value) or (value <= 0 if positive else value < 0):
+        comparator = "> 0" if positive else ">= 0"
+        raise ValueError(f"{name} must be finite and {comparator}")
+
+
 @dataclass(frozen=True, slots=True)
 class BudgetLimits:
     max_turns: int = 6
@@ -20,12 +35,9 @@ class BudgetLimits:
     max_wall_clock_s: float = 30.0
 
     def __post_init__(self) -> None:
-        if self.max_turns < 1:
-            raise ValueError("max_turns must be >= 1")
-        if self.max_tool_calls < 0:
-            raise ValueError("max_tool_calls must be >= 0")
-        if not math.isfinite(self.max_wall_clock_s) or self.max_wall_clock_s <= 0:
-            raise ValueError("max_wall_clock_s must be finite and > 0")
+        _validate_integer("max_turns", self.max_turns, minimum=1)
+        _validate_integer("max_tool_calls", self.max_tool_calls, minimum=0)
+        _validate_clock("max_wall_clock_s", self.max_wall_clock_s, positive=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,12 +47,11 @@ class BudgetExtension:
     wall_clock_s: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.turns < 0:
-            raise ValueError("turns extension must be >= 0")
-        if self.tool_calls < 0:
-            raise ValueError("tool_calls extension must be >= 0")
-        if not math.isfinite(self.wall_clock_s) or self.wall_clock_s < 0:
-            raise ValueError("wall_clock_s extension must be finite and >= 0")
+        _validate_integer("turns extension", self.turns, minimum=0)
+        _validate_integer("tool_calls extension", self.tool_calls, minimum=0)
+        _validate_clock(
+            "wall_clock_s extension", self.wall_clock_s, positive=False
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,13 +103,18 @@ class Budget:
     def wall_clock_exceeded(self, now: float) -> bool:
         return self.elapsed(now) >= self.limits.max_wall_clock_s
 
-    def extend(self, extension: BudgetExtension) -> None:
-        self.limits = BudgetLimits(
+    def extended_limits(self, extension: BudgetExtension) -> BudgetLimits:
+        if not isinstance(extension, BudgetExtension):
+            raise TypeError("extension must be a BudgetExtension")
+        return BudgetLimits(
             max_turns=self.limits.max_turns + extension.turns,
             max_tool_calls=self.limits.max_tool_calls + extension.tool_calls,
             max_wall_clock_s=self.limits.max_wall_clock_s
             + extension.wall_clock_s,
         )
+
+    def extend(self, extension: BudgetExtension) -> None:
+        self.limits = self.extended_limits(extension)
 
     def current(self, limit: BudgetLimit, now: float) -> int | float:
         if limit is BudgetLimit.TURNS:

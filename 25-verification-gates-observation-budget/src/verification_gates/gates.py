@@ -87,7 +87,7 @@ class RegexGate:
     def evaluate(self, call: ToolCall, ctx: GateContext) -> GateDecision:
         del ctx
         payload = json.dumps(
-            dict(call.arguments),
+            call.to_dict()["arguments"],
             sort_keys=True,
             ensure_ascii=False,
             separators=(",", ":"),

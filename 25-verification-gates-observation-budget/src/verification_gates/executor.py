@@ -103,6 +103,7 @@ class GatedToolExecutor:
         self._ledger = ObservationLedger()
         self._refusal_count = 0
         self._original_tokens = 0
+        self._last_turn: int | None = None
 
     @property
     def ledger(self) -> ObservationLedger:
@@ -148,6 +149,11 @@ class GatedToolExecutor:
                 closed=True,
             )
 
+        if self._last_turn is not None and call.turn < self._last_turn:
+            raise ValueError(
+                "call turn cannot precede the latest executed turn"
+            )
+        self._last_turn = call.turn
         last_turn = self._ledger.last_turn
         if last_turn is not None and call.turn < last_turn:
             raise ValueError(

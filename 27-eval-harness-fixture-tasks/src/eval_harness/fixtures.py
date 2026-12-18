@@ -32,14 +32,19 @@ def _as_string(value: object, label: str) -> str:
 def load_tasks(tasks_dir: str | Path) -> tuple[FixtureTask, ...]:
     """Load, validate, and deterministically order every fixture task."""
 
-    root = Path(tasks_dir)
+    root = Path(tasks_dir).resolve()
     if not root.is_dir():
         raise FixtureError(f"tasks directory does not exist: {root}")
 
-    task_dirs = sorted(
-        (entry for entry in root.iterdir() if entry.is_dir()),
-        key=lambda entry: entry.name,
-    )
+    task_dirs: list[Path] = []
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if not entry.is_dir():
+            continue
+        if entry.is_symlink():
+            raise FixtureError(f"task directory must not be a symlink: {entry}")
+        if entry.resolve().parent != root:
+            raise FixtureError(f"task directory escapes {root}: {entry}")
+        task_dirs.append(entry)
     if not task_dirs:
         raise FixtureError(f"no fixture tasks found in {root}")
 
@@ -47,6 +52,8 @@ def load_tasks(tasks_dir: str | Path) -> tuple[FixtureTask, ...]:
     seen: set[str] = set()
     for task_dir in task_dirs:
         task_file = task_dir / "task.json"
+        if task_file.is_symlink():
+            raise FixtureError(f"task.json must not be a symlink: {task_file}")
         if not task_file.is_file():
             raise FixtureError(f"missing task.json: {task_file}")
         try:

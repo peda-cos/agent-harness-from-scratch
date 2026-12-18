@@ -94,7 +94,9 @@ what happened before the pull.
 ### Hooks
 
 Hooks run in registration order. They may mutate the shared payload, return
-`HookSignal.SKIP_STEP` / `HookSignal.PAUSE`, or raise. The loop consumes only
+`HookSignal.SKIP_STEP` / `HookSignal.PAUSE`, or raise. `SKIP_STEP` is only
+supported on `before_step` and `after_step`; returning it on another topic is
+recorded as a hook failure. The loop consumes only
 three mutations: `before_plan.payload["goal"]`, `after_plan.payload["plan"]`,
 and `before_tool_call.payload["call"]`. A failing hook stops later subscribers
 for that topic and is recorded in `HookRegistry.failures`.

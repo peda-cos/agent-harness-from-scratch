@@ -2,32 +2,39 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class ToolCall:
     """One model-authored tool call and the observation it claims to rely on."""
 
     turn: int
     name: str
-    arguments: Mapping[str, object]
-    observed_turn: int | None = None
+    _arguments: Mapping[str, object]
+    observed_turn: int | None
 
-    def __post_init__(self) -> None:
-        if isinstance(self.turn, bool) or not isinstance(self.turn, int):
+    def __init__(
+        self,
+        turn: int,
+        name: str,
+        arguments: Mapping[str, object],
+        observed_turn: int | None = None,
+    ) -> None:
+        if isinstance(turn, bool) or not isinstance(turn, int):
             raise ValueError("turn must be an integer")
-        if self.turn < 1:
+        if turn < 1:
             raise ValueError("turn must be a positive integer")
-        if not isinstance(self.name, str) or not self.name:
+        if not isinstance(name, str) or not name:
             raise ValueError("name must be a non-empty string")
-        if not isinstance(self.arguments, Mapping):
+        if not isinstance(arguments, Mapping):
             raise ValueError("arguments must be a mapping with string keys")
-        if any(not isinstance(key, str) for key in self.arguments):
+        if any(not isinstance(key, str) for key in arguments):
             raise ValueError("arguments must be a mapping with string keys")
-        copied = dict(self.arguments)
+        copied = copy.deepcopy(dict(arguments))
         try:
             json.dumps(
                 copied,
@@ -38,22 +45,31 @@ class ToolCall:
             )
         except (TypeError, ValueError) as exc:
             raise ValueError("arguments must be JSON-serializable") from exc
-        object.__setattr__(self, "arguments", copied)
-        if self.observed_turn is not None:
-            if isinstance(self.observed_turn, bool) or not isinstance(
-                self.observed_turn, int
+        if observed_turn is not None:
+            if isinstance(observed_turn, bool) or not isinstance(
+                observed_turn, int
             ):
                 raise ValueError("observed_turn must be an integer")
-            if self.observed_turn < 0:
-                raise ValueError("observed_turn must be a non-negative integer")
-            if self.observed_turn > self.turn:
+            if observed_turn < 0:
+                raise ValueError(
+                    "observed_turn must be a non-negative integer"
+                )
+            if observed_turn > turn:
                 raise ValueError("observed_turn cannot be in the future")
+        object.__setattr__(self, "turn", turn)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "_arguments", copied)
+        object.__setattr__(self, "observed_turn", observed_turn)
+
+    @property
+    def arguments(self) -> Mapping[str, object]:
+        return copy.deepcopy(dict(self._arguments))
 
     def to_dict(self) -> dict[str, object]:
         return {
             "turn": self.turn,
             "name": self.name,
-            "arguments": dict(self.arguments),
+            "arguments": copy.deepcopy(dict(self._arguments)),
             "observed_turn": self.observed_turn,
         }
 

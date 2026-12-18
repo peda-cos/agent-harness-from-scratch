@@ -121,12 +121,12 @@ class PathGate:
 
     def evaluate(self, call: ToolCall, ctx: GateContext) -> GateDecision:
         del ctx
-        if call.name not in {"read_file", "write_file"}:
-            return GateDecision.permit(self.name)
         try:
             arguments = validate_arguments(call)
         except ValueError as exc:
             return GateDecision.deny(self.name, f"path arguments invalid: {exc}")
+        if call.name not in {"read_file", "write_file"}:
+            return GateDecision.permit(self.name)
         try:
             if call.name == "read_file":
                 validate_read_path(self.root, arguments["path"])

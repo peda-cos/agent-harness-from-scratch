@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -77,7 +78,7 @@ class EvalHarness:
         tests_pass = bool(test_steps) and test_steps[-1].exit_code == 0
         source_ok = actual_source == expected_source
         tests_ok = actual_tests == bundled_tests
-        step_ok = report.step_count < report.limits.max_steps
+        step_ok = report.step_count <= report.limits.max_steps
         observation_ok = (
             report.observation_tokens <= report.limits.observation_tokens
         )
@@ -96,13 +97,23 @@ class EvalHarness:
         )
 
         exposition = prometheus_exposition(report.metrics)
-        required_metric_lines = (
-            'tools_called_total{tool="read_file"} 2',
-            "# TYPE tool_latency_ms histogram",
-            'tool_latency_ms_count{tool="read_file"} 2',
-            'tool_latency_ms_bucket{tool="read_file",le="+Inf"} 2',
+        counts = Counter(
+            step.tool
+            for step in report.steps
+            if step.status != "gate_denied"
         )
-        metrics_ok = all(line in exposition for line in required_metric_lines)
+        required_metric_lines = ["# TYPE tool_latency_ms histogram"]
+        for tool, count in sorted(counts.items()):
+            required_metric_lines.extend(
+                (
+                    f'tools_called_total{{tool="{tool}"}} {count}',
+                    f'tool_latency_ms_count{{tool="{tool}"}} {count}',
+                    f'tool_latency_ms_bucket{{tool="{tool}",le="+Inf"}} {count}',
+                )
+            )
+        metrics_ok = bool(counts) and all(
+            line in exposition for line in required_metric_lines
+        )
 
         checks = (
             EvalCheck(
@@ -132,7 +143,7 @@ class EvalHarness:
             EvalCheck(
                 "step_budget",
                 step_ok,
-                f"{report.step_count} steps < {report.limits.max_steps}",
+                f"{report.step_count} steps <= {report.limits.max_steps}",
             ),
             EvalCheck(
                 "observation_budget",

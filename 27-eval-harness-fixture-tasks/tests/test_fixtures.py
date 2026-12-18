@@ -39,7 +39,7 @@ def test_loads_five_tasks_in_sorted_order() -> None:
     assert [task.id for task in tasks] == sorted(TASK_IDS)
     assert {task.id for task in tasks} == TASK_IDS
     assert Counter(task.verifier for task in tasks) == Counter(
-        {"file_equals": 2, "regex_match": 1, "shell_exit_zero": 2}
+        {"file_equals": 3, "regex_match": 0, "shell_exit_zero": 2}
     )
     for task in tasks:
         assert task.goal.strip()

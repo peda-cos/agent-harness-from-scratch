@@ -10,6 +10,7 @@ from .contract import HookSignal, HookTopic, State
 
 Hook = Callable[["HookContext"], HookSignal | None]
 _AnyHook = Callable[["HookContext"], object]
+_SKIP_STEP_TOPICS = frozenset({HookTopic.BEFORE_STEP, HookTopic.AFTER_STEP})
 
 
 @dataclass(slots=True)
@@ -114,6 +115,22 @@ class HookRegistry:
                     failure=failure,
                 )
             if signal is HookSignal.SKIP_STEP:
+                if topic not in _SKIP_STEP_TOPICS:
+                    failure = HookFailure(
+                        topic=topic,
+                        hook=subscriber.name,
+                        message=(
+                            "TypeError: HookSignal.SKIP_STEP is not supported "
+                            f"for topic {topic.value}"
+                        ),
+                    )
+                    self._failures.append(failure)
+                    return HookOutcome(
+                        payload=context.payload,
+                        skip_next_step=context.skip_next_step,
+                        pause_requested=context.pause_requested,
+                        failure=failure,
+                    )
                 context.request_skip()
             elif signal is HookSignal.PAUSE:
                 context.request_pause()

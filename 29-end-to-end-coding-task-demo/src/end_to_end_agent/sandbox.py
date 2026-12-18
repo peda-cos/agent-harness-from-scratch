@@ -7,6 +7,8 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,18 +28,76 @@ TRUNCATION_MARKER = "\n...[truncated]...\n"
 _POST_KILL_DRAIN_SECONDS = 1.0
 
 
-def _cap_text(text: str, limit: int) -> str:
-    if len(text) <= limit:
+def _fit_prefix(text: str, byte_budget: int) -> str:
+    if byte_budget <= 0:
+        return ""
+    if len(text.encode("utf-8")) <= byte_budget:
         return text
-    if limit <= len(TRUNCATION_MARKER):
-        return text[:limit]
-    body = limit - len(TRUNCATION_MARKER)
-    head = (body + 1) // 2
-    tail = body - head
-    clipped = text[:head] + TRUNCATION_MARKER
-    if tail:
-        clipped += text[-tail:]
-    return clipped
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(text[:middle].encode("utf-8")) <= byte_budget:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low]
+
+
+def _fit_suffix(text: str, byte_budget: int) -> str:
+    if byte_budget <= 0:
+        return ""
+    if len(text.encode("utf-8")) <= byte_budget:
+        return text
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(text[len(text) - middle :].encode("utf-8")) <= byte_budget:
+            low = middle
+        else:
+            high = middle - 1
+    return text[len(text) - low :] if low else ""
+
+
+def _cap_text(text: str, limit: int) -> str:
+    if len(text.encode("utf-8")) <= limit:
+        return text
+    if limit <= 0:
+        return ""
+    marker_bytes = len(TRUNCATION_MARKER.encode("utf-8"))
+    if limit <= marker_bytes:
+        return _fit_prefix(text, limit)
+    body = limit - marker_bytes
+    head_budget = (body + 1) // 2
+    tail_budget = body - head_budget
+    return (
+        _fit_prefix(text, head_budget)
+        + TRUNCATION_MARKER
+        + _fit_suffix(text, tail_budget)
+    )
+
+
+class _BoundedCapture:
+    """Keep only the first and last ``limit`` bytes of a stream."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._total = 0
+
+    def feed(self, chunk: bytes) -> None:
+        remaining = self._limit - len(self._head)
+        if remaining > 0:
+            self._head.extend(chunk[:remaining])
+        self._tail.extend(chunk)
+        if len(self._tail) > self._limit:
+            del self._tail[: len(self._tail) - self._limit]
+        self._total += len(chunk)
+
+    def value(self) -> bytes:
+        if self._total <= self._limit:
+            return bytes(self._head)
+        return bytes(self._head) + bytes(self._tail)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,13 +182,37 @@ class Sandbox:
             path = validate_read_path(self.root, relative)
         except PathViolation as exc:
             return self._denied(str(exc), started)
+        limit = self.limits.max_output_bytes
         try:
             if path.is_dir():
-                return self._ok(tree_listing(self.root), started)
-            text = path.read_text(encoding="utf-8")
+                listing = tree_listing(self.root)
+                return self._ok(_cap_text(listing, limit), started)
+            size = path.stat().st_size
+            if size <= limit:
+                text = path.read_text(encoding="utf-8")
+                return self._ok(_cap_text(text, limit), started)
+            marker_bytes = len(TRUNCATION_MARKER.encode("utf-8"))
+            if limit <= marker_bytes:
+                with path.open("rb") as handle:
+                    head_text = handle.read(limit).decode(
+                        "utf-8", errors="replace"
+                    )
+                return self._ok(_cap_text(head_text, limit), started)
+            body = limit - marker_bytes
+            head_budget = (body + 1) // 2
+            tail_budget = body - head_budget
+            with path.open("rb") as handle:
+                head_bytes = handle.read(head_budget)
+                handle.seek(max(size - tail_budget, 0))
+                tail_bytes = handle.read(tail_budget)
+            combined = (
+                head_bytes.decode("utf-8", errors="replace")
+                + TRUNCATION_MARKER
+                + tail_bytes.decode("utf-8", errors="replace")
+            )
+            return self._ok(_cap_text(combined, limit), started)
         except (OSError, UnicodeError) as exc:
             return self._error(f"read_file failed: {exc}", started)
-        return self._ok(_cap_text(text, self.limits.max_output_bytes), started)
 
     def _write(self, relative: str, content: str, started: float) -> SandboxResult:
         try:
@@ -136,11 +220,23 @@ class Sandbox:
         except PathViolation as exc:
             return self._denied(str(exc), started)
         try:
-            path.write_text(content, encoding="utf-8")
+            data = content.encode("utf-8")
+            descriptor, temporary = tempfile.mkstemp(
+                dir=path.parent, prefix=".write-", suffix=".tmp"
+            )
+            temporary_path = Path(temporary)
+            try:
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary_path, path)
+            except BaseException:
+                temporary_path.unlink(missing_ok=True)
+                raise
         except (OSError, UnicodeError) as exc:
             return self._error(f"write_file failed: {exc}", started)
-        size = len(content.encode("utf-8"))
-        return self._ok(f"wrote {size} bytes to {relative}", started)
+        return self._ok(f"wrote {len(data)} bytes to {relative}", started)
 
     def _run_tests(self, started: float) -> SandboxResult:
         command = [
@@ -177,16 +273,56 @@ class Sandbox:
         except OSError as exc:
             return self._error(f"could not start tests: {exc}", started, code=127)
 
+        stdout_capture = _BoundedCapture(self.limits.max_output_bytes)
+        stderr_capture = _BoundedCapture(self.limits.max_output_bytes)
+
+        def _pump(stream: object, capture: _BoundedCapture) -> None:
+            reader = stream
+            try:
+                while True:
+                    chunk = reader.read(4096)  # type: ignore[attr-defined]
+                    if not chunk:
+                        return
+                    capture.feed(chunk)
+            except (OSError, ValueError):
+                return
+
+        threads = [
+            threading.Thread(
+                target=_pump,
+                args=(process.stdout, stdout_capture),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=_pump,
+                args=(process.stderr, stderr_capture),
+                daemon=True,
+            ),
+        ]
+        for thread in threads:
+            thread.start()
+
         timed_out = False
         try:
-            stdout_bytes, stderr_bytes = process.communicate(
-                timeout=self.limits.test_timeout_seconds
-            )
+            process.wait(timeout=self.limits.test_timeout_seconds)
         except subprocess.TimeoutExpired:
             self._kill_process_group(process)
-            stdout_bytes, stderr_bytes = self._drain(process)
             timed_out = True
-
+            try:
+                process.wait(timeout=_POST_KILL_DRAIN_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+        for thread in threads:
+            thread.join(timeout=_POST_KILL_DRAIN_SECONDS)
+            if thread.is_alive():
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except (OSError, ValueError):
+                            pass
+        stdout_bytes = stdout_capture.value()
+        stderr_bytes = stderr_capture.value()
         stdout = stdout_bytes.decode("utf-8", errors="replace")
         stderr = stderr_bytes.decode("utf-8", errors="replace")
         if timed_out:
@@ -206,7 +342,11 @@ class Sandbox:
                 duration_ms=self._elapsed_ms(started),
             )
 
-        exit_code = process.returncode if process.returncode is not None else 1
+        exit_code = (
+            TIMEOUT_EXIT_CODE
+            if timed_out
+            else (process.returncode if process.returncode is not None else 1)
+        )
         output = (
             f"exit_code={exit_code}\n"
             f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
@@ -232,26 +372,6 @@ class Sandbox:
         except OSError:
             pass
 
-    def _drain(
-        self, process: subprocess.Popen[bytes]
-    ) -> tuple[bytes, bytes]:
-        try:
-            stdout_bytes, stderr_bytes = process.communicate(
-                timeout=_POST_KILL_DRAIN_SECONDS
-            )
-        except subprocess.TimeoutExpired:
-            for stream in (process.stdout, process.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except (OSError, ValueError):
-                        pass
-            try:
-                process.wait(timeout=_POST_KILL_DRAIN_SECONDS)
-            except subprocess.TimeoutExpired:
-                pass
-            return b"", b""
-        return stdout_bytes or b"", stderr_bytes or b""
 
     def _ok(self, output: str, started: float) -> SandboxResult:
         return SandboxResult(

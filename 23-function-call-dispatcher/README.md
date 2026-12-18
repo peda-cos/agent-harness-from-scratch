@@ -138,14 +138,15 @@ flowchart TD
 5. Resolve the effective timeout: per-call override, else the registry record.
 6. With a key, coalesce onto a pending task or return a cached success. Without
    a key, run directly.
-7. Before each handler attempt, consume one tool-call budget unit. Empty budget
-   returns `budget_exceeded`.
-8. Acquire the dispatcher's single semaphore, run
-   `asyncio.wait_for(handler(**args), timeout_ms / 1000)`, release the
-   semaphore. A timeout cancels the handler; `wait_for` waits for that
-   cancellation to finish.
-9. Map the outcome, emit `dispatch.attempt`, retry with backoff if allowed,
-   then return `Ok` or `DispatchError`.
+7. Acquire the dispatcher's single semaphore.
+8. Before each handler attempt, consume one tool-call budget unit. Empty budget
+   returns `budget_exceeded` without emitting an attempt. Emit
+   `dispatch.attempt`, run `asyncio.wait_for(handler(**args), timeout_ms / 1000)`,
+   and release the semaphore. A timeout cancels the handler; `wait_for` waits
+   for that cancellation to finish. Cancellation while waiting for the
+   semaphore consumes no budget and emits no attempt.
+9. Map the outcome, retry with backoff if allowed, then return `Ok` or
+   `DispatchError`.
 
 `gather_bounded` builds one `dispatch` coroutine per `Call` and returns
 `asyncio.gather`'s results in input order. It adds no second semaphore because

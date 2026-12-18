@@ -28,6 +28,19 @@ def _validate_metric_name(name: str) -> None:
         raise ValueError(f"invalid metric name: {name!r}")
 
 
+def _freeze_histogram_labels(labels: Mapping[str, str] | None) -> FrozenLabels:
+    frozen = _freeze_labels(labels)
+    if any(key == "le" for key, _value in frozen):
+        raise ValueError("label name 'le' is reserved for histogram buckets")
+    return frozen
+
+
+def _histogram_family_names(name: str) -> frozenset[str]:
+    return frozenset(
+        {name, f"{name}_bucket", f"{name}_count", f"{name}_sum"}
+    )
+
+
 def _freeze_labels(labels: Mapping[str, str] | None) -> FrozenLabels:
     if not labels:
         return ()
@@ -54,8 +67,8 @@ class Counter:
         labels: Mapping[str, str] | None = None,
         amount: int = 1,
     ) -> None:
-        if amount < 0:
-            raise ValueError("counter amount must be non-negative")
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
+            raise ValueError("counter amount must be a non-negative integer")
         key = _freeze_labels(labels)
         self._values[key] = self._values.get(key, 0) + amount
 
@@ -99,22 +112,24 @@ class Histogram:
         value = float(value_ms)
         if not math.isfinite(value) or value < 0:
             raise ValueError("histogram observations must be finite and non-negative")
-        self._samples.setdefault(_freeze_labels(labels), []).append(value)
+        self._samples.setdefault(
+            _freeze_histogram_labels(labels), []
+        ).append(value)
 
     def samples(self, labels: Mapping[str, str] | None = None) -> tuple[float, ...]:
-        return tuple(self._samples.get(_freeze_labels(labels), []))
+        return tuple(self._samples.get(_freeze_histogram_labels(labels), []))
 
     def count(self, labels: Mapping[str, str] | None = None) -> int:
-        return len(self._samples.get(_freeze_labels(labels), []))
+        return len(self._samples.get(_freeze_histogram_labels(labels), []))
 
     def total(self, labels: Mapping[str, str] | None = None) -> float:
-        return float(sum(self._samples.get(_freeze_labels(labels), [])))
+        return float(sum(self._samples.get(_freeze_histogram_labels(labels), [])))
 
     def bucket_counts(
         self,
         labels: Mapping[str, str] | None = None,
     ) -> tuple[int, ...]:
-        samples = self._samples.get(_freeze_labels(labels), [])
+        samples = self._samples.get(_freeze_histogram_labels(labels), [])
         counts = [sum(1 for sample in samples if sample <= bound) for bound in self.buckets]
         counts.append(len(samples))
         return tuple(counts)
@@ -131,6 +146,13 @@ class MetricsRegistry:
     def counter(self, name: str, help_text: str = "") -> Counter:
         if name in self.histograms:
             raise ValueError(f"{name!r} is already registered as a histogram")
+        if any(
+            name in _histogram_family_names(histogram_name)
+            for histogram_name in self.histograms
+        ):
+            raise ValueError(
+                f"{name!r} conflicts with a registered histogram family"
+            )
         existing = self.counters.get(name)
         if existing is not None:
             if existing.help_text != help_text:
@@ -156,6 +178,21 @@ class MetricsRegistry:
             if existing.buckets != bounds:
                 raise ValueError(f"{name!r} is already registered with different buckets")
             return existing
+        families = _histogram_family_names(name)
+        collisions = {
+            family
+            for family in families
+            if family in self.counters
+            or any(
+                family in _histogram_family_names(other)
+                for other in self.histograms
+            )
+        }
+        if collisions:
+            raise ValueError(
+                f"{name!r} conflicts with registered metric family "
+                f"{sorted(collisions)[0]!r}"
+            )
         histogram = Histogram(name, help_text, buckets)
         self.histograms[name] = histogram
         return histogram

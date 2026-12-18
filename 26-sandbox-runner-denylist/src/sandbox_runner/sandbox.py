@@ -23,7 +23,13 @@ from .models import (
 SHELL_METACHARS = (";", "|", "&", ">", "<", "`", "$(", "\n", "\r")
 INLINE_CODE_FLAGS = frozenset({"-", "--eval", "--exec", "--print", "--run"})
 INLINE_CODE_PREFIXES = ("-c", "-e", "-m", "-p", "-r")
-SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "(", ")", "\n"})
+SHELL_SEPARATORS = frozenset(
+    {";", "&&", "||", "|", "&", "(", ")", "{", "}", "\n"}
+)
+SHELL_REDIRECTION_TOKENS = frozenset(
+    {">", ">>", "<", "<<", "<<<", "<>", ">&", "<&", ">|", "&>", "&>>", "<<-"}
+)
+SHELL_DIRECTORY_BUILTINS = frozenset({"cd", "pushd", "popd"})
 SHELL_PREFIX_KEYWORDS = frozenset(
     {
         "!",
@@ -112,8 +118,85 @@ def _is_inline_flag(token: str) -> bool:
     return token in INLINE_CODE_FLAGS or token.startswith(INLINE_CODE_PREFIXES)
 
 
+def _prepare_shell_command(command: str) -> str:
+    """Normalize shell newlines while preserving quoted content."""
+
+    prepared: list[str] = []
+    quote: str | None = None
+    index = 0
+    length = len(command)
+    while index < length:
+        character = command[index]
+        if quote == "'":
+            prepared.append(character)
+            if character == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"':
+            if character == "\\" and index + 1 < length:
+                following = command[index + 1]
+                if following == "\n":
+                    index += 2
+                    continue
+                if following == "\r":
+                    index += (
+                        3
+                        if index + 2 < length and command[index + 2] == "\n"
+                        else 2
+                    )
+                    continue
+                prepared.append(character)
+                prepared.append(following)
+                index += 2
+                continue
+            prepared.append(character)
+            if character == '"':
+                quote = None
+            index += 1
+            continue
+        if character in {"'", '"'}:
+            quote = character
+            prepared.append(character)
+            index += 1
+            continue
+        if character == "\\":
+            if index + 1 < length and command[index + 1] in {"\r", "\n"}:
+                if command[index + 1] == "\r" and (
+                    index + 2 < length and command[index + 2] == "\n"
+                ):
+                    index += 3
+                else:
+                    index += 2
+                continue
+            if index + 1 < length:
+                prepared.append(character)
+                prepared.append(command[index + 1])
+                index += 2
+                continue
+            prepared.append(character)
+            index += 1
+            continue
+        if character in {"\r", "\n"}:
+            if character == "\r" and (
+                index + 1 < length and command[index + 1] == "\n"
+            ):
+                index += 2
+            else:
+                index += 1
+            prepared.append(";")
+            continue
+        prepared.append(character)
+        index += 1
+    return "".join(prepared)
+
+
 def _shell_tokens(command: str) -> list[str]:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer = shlex.shlex(
+        _prepare_shell_command(command),
+        posix=True,
+        punctuation_chars=True,
+    )
     lexer.whitespace_split = True
     return list(lexer)
 
@@ -122,18 +205,36 @@ def _command_positions(tokens: Sequence[str]) -> tuple[int, ...]:
     positions: list[int] = []
     index = 0
     length = len(tokens)
+    at_command_start = True
     while index < length:
-        if index == 0 or tokens[index - 1] in SHELL_SEPARATORS:
-            cursor = index
-            while cursor < length and _ASSIGNMENT.match(tokens[cursor]):
-                cursor += 1
-            while cursor < length and tokens[cursor] in SHELL_PREFIX_KEYWORDS:
-                cursor += 1
-            if cursor < length:
-                positions.append(cursor)
-            index = cursor + 1
-        else:
+        token = tokens[index]
+        if token in SHELL_SEPARATORS:
+            at_command_start = True
             index += 1
+            continue
+        if not at_command_start:
+            index += 1
+            continue
+        if (
+            _ASSIGNMENT.match(token)
+            or token in SHELL_PREFIX_KEYWORDS
+            or token in {"{", "}"}
+        ):
+            index += 1
+            continue
+        if (
+            token.isdigit()
+            and index + 1 < length
+            and tokens[index + 1] in SHELL_REDIRECTION_TOKENS
+        ):
+            index += 1
+            continue
+        if token in SHELL_REDIRECTION_TOKENS:
+            index += 2
+            continue
+        positions.append(index)
+        at_command_start = False
+        index += 1
     return tuple(positions)
 
 
@@ -170,6 +271,9 @@ def _wrapper_target(
             if token == "--":
                 cursor += 1
                 break
+            if token == "-":
+                cursor += 1
+                continue
             if token.startswith("-") and token != "-":
                 combined = not token.startswith("--") and "S" in token[1:]
                 if token == "-S" or token.startswith("--split-string") or combined:
@@ -272,6 +376,14 @@ class Sandbox:
         )
         if reason is not None:
             return self._deny(reason, started)
+
+        if invocation.shell:
+            reason = self._check_shell_directory_builtins(
+                invocation.tokens,
+                invocation.command_positions,
+            )
+            if reason is not None:
+                return self._deny(reason, started)
 
         if not invocation.shell:
             reason = self._check_shell_metachars(invocation.tokens)
@@ -442,6 +554,25 @@ class Sandbox:
             for meta in SHELL_METACHARS:
                 if meta in token:
                     return f"shell metacharacter in argument: {token!r}"
+        return None
+
+    def _check_shell_directory_builtins(
+        self, tokens: Sequence[str], command_positions: Sequence[int]
+    ) -> str | None:
+        positions, wrapper_reason = _expanded_command_positions(
+            tokens, command_positions
+        )
+        if wrapper_reason is not None:
+            return f"{wrapper_reason} in shell command"
+        for position in positions:
+            if position >= len(tokens):
+                continue
+            name = _command_name(tokens[position])
+            if name in SHELL_DIRECTORY_BUILTINS:
+                return (
+                    f"directory-changing shell builtin '{name}' "
+                    "cannot be path-checked"
+                )
         return None
 
     def _resolve_cwd(

@@ -7,6 +7,7 @@ This module never calls a handler, reads the clock, or mutates its inputs.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -71,13 +72,17 @@ class ValidationError:
     expected: object = None
     actual: object = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "expected", copy.deepcopy(self.expected))
+        object.__setattr__(self, "actual", copy.deepcopy(self.actual))
+
     def to_dict(self) -> dict[str, object]:
         return {
             "path": self.path,
             "keyword": self.keyword,
             "message": self.message,
-            "expected": self.expected,
-            "actual": self.actual,
+            "expected": copy.deepcopy(self.expected),
+            "actual": copy.deepcopy(self.actual),
         }
 
 

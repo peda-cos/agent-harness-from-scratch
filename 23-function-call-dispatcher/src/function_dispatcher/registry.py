@@ -7,6 +7,7 @@ import inspect
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Protocol, TypeAlias, cast
 
 DEFAULT_TIMEOUT_MS = 30_000
@@ -166,6 +167,16 @@ def _check_schema(schema: Mapping[str, object]) -> dict[str, object]:
     return copy.deepcopy(normalized)
 
 
+def _freeze_schema(value: object) -> object:
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {key: _freeze_schema(item) for key, item in value.items()}
+        )
+    if isinstance(value, list):
+        return tuple(_freeze_schema(item) for item in value)
+    return value
+
+
 def _is_async_callable(handler: Callable[..., object]) -> bool:
     if inspect.iscoroutinefunction(handler):
         return True
@@ -207,7 +218,9 @@ class ToolRegistry:
 
         record = ToolRecord(
             name=name,
-            schema=_check_schema(schema),
+            schema=cast(
+                Mapping[str, object], _freeze_schema(_check_schema(schema))
+            ),
             handler=handler,
             description=description,
             idempotent=idempotent,
@@ -235,8 +248,11 @@ class ToolRegistry:
 def _validate_object(
     schema: Mapping[str, object], args: Mapping[str, object]
 ) -> tuple[ValidationIssue, ...]:
-    required = cast(list[str], schema.get("required", []))
-    properties = cast(dict[str, dict[str, str]], schema.get("properties", {}))
+    required = cast(Sequence[str], schema.get("required", ()))
+    properties = cast(
+        Mapping[str, Mapping[str, object]],
+        schema.get("properties", {}),
+    )
     issues: list[ValidationIssue] = []
 
     for name in required:
@@ -250,7 +266,9 @@ def _validate_object(
     for name, prop_schema in properties.items():
         if name not in args:
             continue
-        expected = prop_schema["type"]
+        expected_type = prop_schema["type"]
+        assert isinstance(expected_type, str)
+        expected = expected_type
         value = args[name]
         if not _matches_type(value, expected):
             issues.append(

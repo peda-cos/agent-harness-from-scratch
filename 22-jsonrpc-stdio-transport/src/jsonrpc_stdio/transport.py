@@ -8,6 +8,7 @@ transport never sees a tool registry.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, BinaryIO, Callable, Final, NoReturn, TypeAlias, cast
 
@@ -87,9 +88,59 @@ def _extract_id(obj: dict[str, Any]) -> tuple[RpcId, bool, bool]:
         return None, True, True
     if isinstance(value, bool):
         return None, True, False
-    if isinstance(value, (str, int, float)):
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return None, True, False
+        return value, True, True
+    if isinstance(value, int):
+        return value, True, True
+    if isinstance(value, float) and math.isfinite(value):
         return value, True, True
     return None, True, False
+
+
+def _jsonish_safe(value: object) -> bool:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(
+            _jsonish_safe(key) and _jsonish_safe(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return all(_jsonish_safe(item) for item in value)
+    return True
+
+
+def _sanitize_text(text: str) -> str:
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _safe_rpc_id(request_id: object) -> RpcId:
+    value = request_id
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return None
 
 
 def _classify(value: object) -> Request | Notification | InvalidRequest:
@@ -100,6 +151,11 @@ def _classify(value: object) -> Request | Notification | InvalidRequest:
     if not id_valid:
         return InvalidRequest("id must be a string, number, or null", None)
     echoed_id = request_id if present else None
+    if not _jsonish_safe(obj):
+        return InvalidRequest(
+            "request contains a non-finite number or unencodable string",
+            echoed_id,
+        )
     if obj.get("jsonrpc") != "2.0":
         return InvalidRequest('jsonrpc must be exactly "2.0"', echoed_id)
     method = obj.get("method")
@@ -198,9 +254,35 @@ class StdioTransport:
         message: str,
         data: object = _MISSING,
     ) -> bytes:
+        safe_id = _safe_rpc_id(request_id)
+        safe_message = _sanitize_text(message)
         return self._encode(
-            self._error_object(request_id, code, message, data)
+            self._error_object(safe_id, code, safe_message, data)
         )
+
+    def _safe_error_payload(
+        self,
+        request_id: RpcId,
+        code: int,
+        message: str,
+        data: object = _MISSING,
+    ) -> bytes:
+        try:
+            return self._error_payload(request_id, code, message, data)
+        except (TypeError, ValueError, UnicodeError):
+            try:
+                return self._error_payload(request_id, code, message)
+            except (TypeError, ValueError, UnicodeError):
+                return self._encode(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": INTERNAL_ERROR,
+                            "message": "Internal error",
+                        },
+                    }
+                )
 
     def write_response(self, request_id: RpcId, result: object) -> None:
         """Write one success response line."""
@@ -241,7 +323,7 @@ class StdioTransport:
         item: Request | Notification | InvalidRequest,
     ) -> bytes | None:
         if isinstance(item, InvalidRequest):
-            return self._error_payload(
+            return self._safe_error_payload(
                 item.id, INVALID_REQUEST, "Invalid Request"
             )
         if isinstance(item, Notification):
@@ -255,14 +337,19 @@ class StdioTransport:
         try:
             result = self._handler(item.method, item.params)
         except MethodNotFound:
-            return self._error_payload(
+            return self._safe_error_payload(
                 item.id, METHOD_NOT_FOUND, "Method not found"
             )
         except InvalidParams as exc:
-            message = str(exc) or "Invalid params"
-            return self._error_payload(item.id, INVALID_PARAMS, message)
+            try:
+                message = str(exc) or "Invalid params"
+            except Exception:
+                message = "Invalid params"
+            return self._safe_error_payload(
+                item.id, INVALID_PARAMS, message
+            )
         except Exception as exc:
-            return self._error_payload(
+            return self._safe_error_payload(
                 item.id,
                 INTERNAL_ERROR,
                 "Internal error",
@@ -274,7 +361,7 @@ class StdioTransport:
                 {"jsonrpc": "2.0", "id": item.id, "result": result}
             )
         except Exception as exc:
-            return self._error_payload(
+            return self._safe_error_payload(
                 item.id,
                 INTERNAL_ERROR,
                 "Internal error",

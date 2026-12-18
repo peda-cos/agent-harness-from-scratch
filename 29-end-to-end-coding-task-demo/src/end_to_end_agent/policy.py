@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Literal, Protocol
 
+from .ledger import TRUNCATION_MARKER
 from .models import ToolCall
 
 PolicyState = Literal[
@@ -122,6 +123,12 @@ class CodingAgentPolicy:
         elif self._state == "INSPECT":
             if exit_code != 0:
                 self._fail("could not read the failing source")
+            elif (
+                TRUNCATION_MARKER in observation
+                or "def fizzbuzz(" not in observation
+                or not observation.endswith("return values\n")
+            ):
+                self._fail("source observation was incomplete or truncated")
             elif not OFF_BY_ONE.search(observation):
                 self._fail("source does not contain the known off-by-one")
             else:

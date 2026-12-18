@@ -298,7 +298,21 @@ class HarnessLoop:
             raise ProtocolError("pause pulls require a ResumeDecision")
         if pull.pause is None:
             raise ProtocolError("pause pull is missing pause details")
-        self._validate_extension(pull.pause, payload.extension)
+        extension = payload.extension
+        if extension is not None and not isinstance(extension, BudgetExtension):
+            raise ProtocolError(
+                "pause extension must be a BudgetExtension or None"
+            )
+        self._validate_extension(pull.pause, extension)
+        if extension is not None:
+            if self._budget is None:
+                raise IllegalTransition("session has no active budget")
+            try:
+                self._budget.extended_limits(extension)
+            except ValueError as exc:
+                raise BudgetNotExtended(
+                    f"invalid budget extension: {exc}"
+                ) from exc
         return self._advance(payload)
 
     def close(self) -> SessionResult:
@@ -368,7 +382,38 @@ class HarnessLoop:
             )
             return self._finish(Outcome.ABORTED, trigger="aborted")
 
-        draft = tuple(self._planner.plan(planned_goal))
+        try:
+            raw_plan = tuple(self._planner.plan(planned_goal))
+        except Exception as exc:
+            try:
+                detail = str(exc)
+            except Exception:
+                detail = ""
+            message = (
+                f"{type(exc).__name__}: {detail}"
+                if detail
+                else type(exc).__name__
+            )
+            self._record_on_error(
+                HookFailure(
+                    topic=HookTopic.BEFORE_PLAN,
+                    hook="planner",
+                    message=message,
+                )
+            )
+            return self._finish(Outcome.ABORTED, trigger="aborted")
+        draft = self._parse_plan(raw_plan)
+        if draft is None:
+            self._record_on_error(
+                HookFailure(
+                    topic=HookTopic.BEFORE_PLAN,
+                    hook="planner",
+                    message=(
+                        "TypeError: planner must return an iterable of PlanStep"
+                    ),
+                )
+            )
+            return self._finish(Outcome.ABORTED, trigger="aborted")
         self._events.append(
             EventType.PLAN_DRAFT,
             {"goal": planned_goal, "plan": _plan_data(draft)},
@@ -644,7 +689,12 @@ class HarnessLoop:
                 if self._failed_steps or self._skipped_steps
                 else Outcome.GOAL_MET
             )
-            return self._finish(outcome, trigger="goal_met")
+            trigger = (
+                "incomplete"
+                if outcome is Outcome.INCOMPLETE
+                else "goal_met"
+            )
+            return self._finish(outcome, trigger=trigger)
         self._transition(State.EXECUTING, "next_step")
         return None
 

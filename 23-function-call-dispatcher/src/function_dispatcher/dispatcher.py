@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -58,7 +59,12 @@ def _positive_int(value: object, label: str) -> int:
 
 
 def _non_negative_float(value: object, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
         raise ValueError(f"{label} must be a non-negative number")
     return float(value)
 
@@ -85,8 +91,15 @@ def _check_key(key: str | None) -> str | None:
     return key
 
 
+def _safe_exception_text(exc: BaseException) -> str:
+    try:
+        return str(exc).strip()
+    except Exception:
+        return ""
+
+
 def internal_message(name: str, exc: Exception) -> str:
-    detail = str(exc).strip()
+    detail = _safe_exception_text(exc)
     message = f"tool '{name}' raised {type(exc).__name__}"
     if detail:
         message += f": {detail[:200]}"
@@ -240,46 +253,47 @@ class Dispatcher:
     ) -> DispatchOutcome:
         attempts = 0
         while True:
-            if budget is not None and not budget.try_consume():
-                return self._error(
-                    "budget_exceeded",
-                    f"tool call budget exhausted before invoking '{record.name}'",
-                    attempts,
+            async with self._semaphore:
+                if budget is not None and not budget.try_consume():
+                    return self._error(
+                        "budget_exceeded",
+                        f"tool call budget exhausted before invoking '{record.name}'",
+                        attempts,
+                    )
+
+                attempts += 1
+                self._emit(
+                    {
+                        "event": "dispatch.attempt",
+                        "tool": record.name,
+                        "attempt": attempts,
+                        "max_attempts": self._max_attempts,
+                        "timeout_ms": timeout_ms,
+                        "idempotency_key": idempotency_key,
+                    }
                 )
 
-            attempts += 1
-            self._emit(
-                {
-                    "event": "dispatch.attempt",
-                    "tool": record.name,
-                    "attempt": attempts,
-                    "max_attempts": self._max_attempts,
-                    "timeout_ms": timeout_ms,
-                    "idempotency_key": idempotency_key,
-                }
-            )
-
-            try:
-                async with self._semaphore:
+                try:
                     result = await asyncio.wait_for(
                         record.handler(**args), timeout_ms / 1000.0
                     )
-                return Ok(result)
-            except TimeoutError:
-                failure = _Failure(
-                    "timeout",
-                    f"tool '{record.name}' timed out after {timeout_ms} ms",
-                )
-            except TransientError as exc:
-                detail = str(exc).strip()[:200]
-                message = f"tool '{record.name}' failed transiently"
-                if detail:
-                    message += f": {detail}"
-                failure = _Failure("transient", message)
-            except Exception as exc:
-                return self._error(
-                    "internal", internal_message(record.name, exc), attempts
-                )
+                except TimeoutError:
+                    failure = _Failure(
+                        "timeout",
+                        f"tool '{record.name}' timed out after {timeout_ms} ms",
+                    )
+                except TransientError as exc:
+                    detail = _safe_exception_text(exc)[:200]
+                    message = f"tool '{record.name}' failed transiently"
+                    if detail:
+                        message += f": {detail}"
+                    failure = _Failure("transient", message)
+                except Exception as exc:
+                    return self._error(
+                        "internal", internal_message(record.name, exc), attempts
+                    )
+                else:
+                    return Ok(result)
 
             if failure.kind == "timeout" and not record.idempotent:
                 return self._error("timeout", failure.message, attempts)

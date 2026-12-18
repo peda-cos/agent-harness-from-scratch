@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
@@ -42,6 +43,7 @@ _DENIED_EXECUTABLES = frozenset(
 )
 _DEFAULT_TIMEOUT_SECONDS = 5.0
 _MAX_TIMEOUT_SECONDS = 60.0
+_POST_KILL_DRAIN_SECONDS = 1.0
 
 
 class VerifierRegistry:
@@ -169,8 +171,12 @@ def shell_exit_zero(
     argv = [sys.executable if item == "{python}" else item for item in command]
 
     executable = Path(argv[0]).name.lower()
+    if executable.endswith(".exe"):
+        executable = executable[:-4]
     if executable in _DENIED_EXECUTABLES:
         raise FixtureError(f"verifier command is denylisted: {argv[0]!r}")
+    if not _restore_trusted_command_files(task, scratch, argv):
+        return False
 
     environment = {
         "PATH": os.environ.get("PATH", os.defpath),
@@ -180,20 +186,83 @@ def shell_exit_zero(
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             argv,
             cwd=scratch,
             env=environment,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            start_new_session=(os.name == "posix"),
         )
-    except subprocess.TimeoutExpired:
-        return False
     except (OSError, ValueError) as exc:
         raise FixtureError(f"cannot run verifier command {argv!r}: {exc}") from exc
-    return completed.returncode == 0
+
+    try:
+        process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(process)
+        try:
+            process.communicate(timeout=_POST_KILL_DRAIN_SECONDS)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=_POST_KILL_DRAIN_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+        return False
+    except (OSError, ValueError) as exc:
+        _kill_process_group(process)
+        raise FixtureError(f"cannot run verifier command {argv!r}: {exc}") from exc
+    return process.returncode == 0
+
+
+def _restore_trusted_command_files(
+    task: FixtureTask, scratch: Path, argv: list[str]
+) -> bool:
+    for token in argv[1:]:
+        if not token or token.startswith("-"):
+            continue
+        try:
+            source = safe_child(task.setup_dir, token)
+        except FixtureError:
+            continue
+        if not source.is_file():
+            continue
+        try:
+            destination = safe_child(scratch, token)
+        except FixtureError:
+            return False
+        if destination == scratch or destination.is_dir():
+            return False
+        if destination.exists() or destination.is_symlink():
+            destination.unlink()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(source.read_bytes())
+    return True
+
+
+def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
+    if os.name == "posix":
+        try:
+            if os.getpgid(process.pid) == process.pid:
+                os.killpg(process.pid, signal.SIGKILL)
+        except (AttributeError, OSError):
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
 
 
 def builtin_registry() -> VerifierRegistry:

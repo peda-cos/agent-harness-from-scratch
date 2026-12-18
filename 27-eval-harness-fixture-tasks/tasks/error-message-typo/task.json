@@ -3,10 +3,10 @@
   "goal": "The ValueError in parse_port says 'invalid portt'. Correct it to 'invalid port' and change nothing else.",
   "setup": {"copy": "buggy"},
   "verifier": {
-    "name": "regex_match",
+    "name": "file_equals",
     "params": {
       "path": "validation.py",
-      "pattern": "(?s)^(?!.*portt).*raise ValueError\\(\"invalid port\"\\)"
+      "expected": "expected/validation.py"
     }
   }
 }

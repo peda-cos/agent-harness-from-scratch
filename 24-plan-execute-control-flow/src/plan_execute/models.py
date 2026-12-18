@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
 Event: TypeAlias = dict[str, object]
@@ -26,6 +27,7 @@ class Step:
     expected_outcome: str
     result: object | None = None
     error: str | None = None
+    _executed: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if isinstance(self.id, bool) or not isinstance(self.id, int):
@@ -36,7 +38,7 @@ class Step:
             raise ValueError("tool_name must be a non-empty string")
         if not isinstance(self.args, dict):
             raise TypeError("args must be a dict")
-        self.args = dict(self.args)
+        self.args = copy.deepcopy(dict(self.args))
         if not isinstance(self.expected_outcome, str) or not self.expected_outcome:
             raise ValueError("expected_outcome must be a non-empty string")
         if self.result is not None and self.error is not None:
@@ -45,12 +47,14 @@ class Step:
             not isinstance(self.error, str) or not self.error
         ):
             raise ValueError("error must be a non-empty string when set")
+        if self.result is not None or self.error is not None:
+            self._executed = True
 
     def to_dict(self) -> dict[str, object]:
         return {
             "id": self.id,
             "tool_name": self.tool_name,
-            "args": dict(self.args),
+            "args": copy.deepcopy(self.args),
             "expected_outcome": self.expected_outcome,
             "result": self.result,
             "error": self.error,
@@ -95,7 +99,7 @@ class SessionResult:
             "reason": self.reason,
             "history": [step.to_dict() for step in self.history],
             "revisions": [diff.to_dict() for diff in self.revisions],
-            "events": list(self.events),
+            "events": copy.deepcopy(self.events),
         }
 
 
@@ -111,7 +115,7 @@ def validate_plan(plan: Sequence[Step]) -> None:
                 "plan step ids must be strictly increasing, "
                 f"got {previous} then {step.id}"
             )
-        if step.result is not None or step.error is not None:
+        if step._executed or step.result is not None or step.error is not None:
             raise ValueError(f"planner returned executed step {step.id}")
         previous = step.id
 
